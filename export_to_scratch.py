@@ -5,6 +5,8 @@ This is intentionally a toy reduction, not a faithful port of TinyGPT: the
 Scratch project keeps a small slice of the token embeddings and implements
 single-query scaled dot-product attention over those embeddings. It omits the
 Transformer's learned projections, feed-forward layers, and most vocabulary.
+The Scratch sprite accepts one space-separated prompt, then generates a short
+continuation automatically without asking for another prompt.
 """
 
 from __future__ import annotations
@@ -182,6 +184,20 @@ class BlockBuilder:
             fields={"LIST": [name, self.lists[name]]},
         )
 
+    def replace_list_item(self, name: str, index: object, value: object) -> None:
+        self.add(
+            "data_replaceitemoflist",
+            inputs={"INDEX": index, "ITEM": value},
+            fields={"LIST": [name, self.lists[name]]},
+        )
+
+    def delete_list_item(self, name: str, index: object) -> None:
+        self.add(
+            "data_deleteoflist",
+            inputs={"INDEX": index},
+            fields={"LIST": [name, self.lists[name]]},
+        )
+
 
 def number(value: int | float) -> Literal:
     return Literal(value, 4)
@@ -224,12 +240,13 @@ def mathop(name: str, value: object) -> Expression:
 
 
 def build_sprite(
-    words: list[str], vectors: list[list[float]]
+    words: list[str], vectors: list[list[float]], generation_length: int
 ) -> dict:
     variable_names = [
-        "Prompt word",
+        "Prompt",
+        "Current word",
+        "Character",
         "Output",
-        "Done",
         "Current token",
         "Query token",
         "Position",
@@ -255,15 +272,14 @@ def build_sprite(
         variables[name]: [name, 0] for name in variable_names
     }
     scratch_lists = {
-        lists["Vocabulary"]: ["Vocabulary", words, False],
+        lists["Vocabulary"]: ["Vocabulary", words],
         lists["Embedding weights"]: [
             "Embedding weights",
             [round(value, 6) for vector in vectors for value in vector],
-            False,
         ],
-        lists["History"]: ["History", [], False],
-        lists["Scores"]: ["Scores", [], False],
-        lists["Context"]: ["Context", [], False],
+        lists["History"]: ["History", []],
+        lists["Scores"]: ["Scores", []],
+        lists["Context"]: ["Context", []],
     }
 
     b = BlockBuilder(blocks, variables, lists)
@@ -272,47 +288,29 @@ def build_sprite(
     b.delete_all("Scores")
     b.delete_all("Context")
     b.set_variable("Output", text(""))
-    b.set_variable("Done", number(0))
+    b.add(
+        "sensing_askandwait",
+        inputs={"QUESTION": text("Type your prompt (up to 8 words):")},
+    )
+    b.set_variable("Prompt", Expression("sensing_answer"))
+    b.set_variable("Current word", text(""))
+    b.set_variable("Position", number(1))
 
-    def read_prompt_word(body: BlockBuilder) -> None:
-        body.add(
-            "sensing_askandwait",
-            inputs={
-                "QUESTION": text(
-                    "Enter a prompt word (blank to finish; up to 8 words):"
-                )
-            },
-        )
-        body.set_variable("Prompt word", Expression("sensing_answer"))
-
-        def finish_prompt(body2: BlockBuilder) -> None:
-            body2.set_variable("Done", number(1))
-
-        body.conditional(
-            Expression(
-                "operator_equals",
-                inputs={
-                    "OPERAND1": variable("Prompt word", variables),
-                    "OPERAND2": text(""),
-                },
-            ),
-            finish_prompt,
-        )
-
-        def use_prompt_word(body2: BlockBuilder) -> None:
-            body2.set_variable(
+    def save_current_word(body: BlockBuilder) -> None:
+        def save_nonempty(inner: BlockBuilder) -> None:
+            inner.set_variable(
                 "Current token",
                 Expression(
                     "data_itemnumoflist",
-                    inputs={"ITEM": variable("Prompt word", variables)},
+                    inputs={"ITEM": variable("Current word", variables)},
                     fields={"LIST": ["Vocabulary", lists["Vocabulary"]]},
                 ),
             )
 
-            def use_unknown_token(body3: BlockBuilder) -> None:
-                body3.set_variable("Current token", number(1))
+            def use_unknown(unknown: BlockBuilder) -> None:
+                unknown.set_variable("Current token", number(1))
 
-            body2.conditional(
+            inner.conditional(
                 Expression(
                     "operator_lt",
                     inputs={
@@ -320,15 +318,15 @@ def build_sprite(
                         "OPERAND2": number(1),
                     },
                 ),
-                use_unknown_token,
+                use_unknown,
             )
-            body2.add_to_list("History", variable("Current token", variables))
+            inner.add_to_list("History", variable("Current token", variables))
 
-            def start_output(body3: BlockBuilder) -> None:
-                body3.set_variable("Output", variable("Prompt word", variables))
+            def start_output(output: BlockBuilder) -> None:
+                output.set_variable("Output", variable("Current word", variables))
 
-            def append_output(body3: BlockBuilder) -> None:
-                body3.set_variable(
+            def append_output(output: BlockBuilder) -> None:
+                output.set_variable(
                     "Output",
                     Expression(
                         "operator_join",
@@ -338,14 +336,14 @@ def build_sprite(
                                 "operator_join",
                                 inputs={
                                     "STRING1": text(" "),
-                                    "STRING2": variable("Prompt word", variables),
+                                    "STRING2": variable("Current word", variables),
                                 },
                             ),
                         },
                     ),
                 )
 
-            body2.conditional(
+            inner.conditional(
                 Expression(
                     "operator_equals",
                     inputs={
@@ -355,8 +353,7 @@ def build_sprite(
                 ),
                 start_output,
             )
-            # For later words, append unless this was the first token.
-            body2.conditional(
+            inner.conditional(
                 Expression(
                     "operator_gt",
                     inputs={
@@ -367,25 +364,6 @@ def build_sprite(
                 append_output,
             )
 
-            def stop_at_limit(body3: BlockBuilder) -> None:
-                body3.set_variable("Done", number(1))
-
-            body2.conditional(
-                Expression(
-                    "operator_not",
-                    inputs={
-                        "OPERAND": Expression(
-                            "operator_lt",
-                            inputs={
-                                "OPERAND1": list_length("History", lists),
-                                "OPERAND2": number(8),
-                            },
-                        )
-                    },
-                ),
-                stop_at_limit,
-            )
-
         body.conditional(
             Expression(
                 "operator_not",
@@ -393,25 +371,109 @@ def build_sprite(
                     "OPERAND": Expression(
                         "operator_equals",
                         inputs={
-                            "OPERAND1": variable("Prompt word", variables),
+                            "OPERAND1": variable("Current word", variables),
                             "OPERAND2": text(""),
                         },
                     )
                 },
             ),
-            use_prompt_word,
+            save_nonempty,
         )
+        body.set_variable("Current word", text(""))
+
+    def scan_character(body: BlockBuilder) -> None:
+        body.set_variable(
+            "Character",
+            Expression(
+                "operator_letter_of",
+                inputs={
+                    "LETTER": variable("Position", variables),
+                    "STRING": variable("Prompt", variables),
+                },
+            ),
+        )
+
+        def save_on_space(inner: BlockBuilder) -> None:
+            save_current_word(inner)
+
+        def append_character(inner: BlockBuilder) -> None:
+            inner.set_variable(
+                "Current word",
+                Expression(
+                    "operator_join",
+                    inputs={
+                        "STRING1": variable("Current word", variables),
+                        "STRING2": variable("Character", variables),
+                    },
+                ),
+            )
+
+        delimiter = None
+        for punctuation in (
+            " ",
+            ".",
+            ",",
+            "!",
+            "?",
+            ";",
+            ":",
+            "(",
+            ")",
+            "'",
+            '"',
+            "-",
+        ):
+            equals = Expression(
+                "operator_equals",
+                inputs={
+                    "OPERAND1": variable("Character", variables),
+                    "OPERAND2": text(punctuation),
+                },
+            )
+            delimiter = (
+                equals
+                if delimiter is None
+                else Expression(
+                    "operator_or",
+                    inputs={"OPERAND1": delimiter, "OPERAND2": equals},
+                )
+            )
+        body.conditional(delimiter, save_on_space)
+        body.conditional(
+            Expression(
+                "operator_not",
+                inputs={"OPERAND": delimiter},
+            ),
+            append_character,
+        )
+        body.change_variable("Position", number(1))
 
     b.repeat_until(
         Expression(
-            "operator_equals",
+            "operator_or",
             inputs={
-                "OPERAND1": variable("Done", variables),
-                "OPERAND2": number(1),
+                "OPERAND1": Expression(
+                    "operator_gt",
+                    inputs={
+                        "OPERAND1": variable("Position", variables),
+                        "OPERAND2": Expression(
+                            "operator_length",
+                            inputs={"STRING": variable("Prompt", variables)},
+                        ),
+                    },
+                ),
+                "OPERAND2": Expression(
+                    "operator_gt",
+                    inputs={
+                        "OPERAND1": list_length("History", lists),
+                        "OPERAND2": number(7),
+                    },
+                ),
             },
         ),
-        read_prompt_word,
+        scan_character,
     )
+    save_current_word(b)
 
     def use_unknown_when_empty(body: BlockBuilder) -> None:
         body.add_to_list("History", number(1))
@@ -427,6 +489,8 @@ def build_sprite(
         ),
         use_unknown_when_empty,
     )
+
+    inference_predecessor = b.last
 
     def score_history_item(body: BlockBuilder) -> None:
         body.set_variable("Score", number(0))
@@ -539,8 +603,8 @@ def build_sprite(
     b.repeat(number(len(vectors[0])), compute_context_dimension)
 
     b.set_variable("Best score", number(-1_000_000))
-    b.set_variable("Best token", number(1))
-    b.set_variable("Candidate", number(1))
+    b.set_variable("Best token", number(2))
+    b.set_variable("Candidate", number(2))
 
     def score_candidate(body: BlockBuilder) -> None:
         body.set_variable("Score", number(0))
@@ -572,6 +636,21 @@ def build_sprite(
 
         body.repeat(number(len(vectors[0])), sum_candidate_score)
 
+        body.conditional(
+            Expression(
+                "operator_gt",
+                inputs={
+                    "OPERAND1": Expression(
+                        "data_itemnumoflist",
+                        inputs={"ITEM": variable("Candidate", variables)},
+                        fields={"LIST": ["History", lists["History"]]},
+                    ),
+                    "OPERAND2": number(0),
+                },
+            ),
+            lambda repeated: repeated.change_variable("Score", number(-1000)),
+        )
+
         def remember_candidate(body2: BlockBuilder) -> None:
             body2.set_variable("Best score", variable("Score", variables))
             body2.set_variable("Best token", variable("Candidate", variables))
@@ -588,7 +667,7 @@ def build_sprite(
         )
         body.change_variable("Candidate", number(1))
 
-    b.repeat(list_length("Vocabulary", lists), score_candidate)
+    b.repeat(number(len(words) - 1), score_candidate)
     b.add_to_list("History", variable("Best token", variables))
     b.set_variable(
         "Output",
@@ -610,7 +689,29 @@ def build_sprite(
             },
         ),
     )
-    b.add("looks_say", inputs={"MESSAGE": variable("Output", variables)})
+    inference_first = blocks[inference_predecessor]["next"]
+    inference_last = b.last
+    repeat_id = uuid.uuid4().hex
+    blocks[repeat_id] = {
+        "opcode": "control_repeat",
+        "next": None,
+        "parent": inference_predecessor,
+        "inputs": {
+            "TIMES": [1, [4, str(generation_length)]],
+            "SUBSTACK": [2, inference_first],
+        },
+        "fields": {},
+        "shadow": False,
+        "topLevel": False,
+    }
+    blocks[inference_predecessor]["next"] = repeat_id
+    blocks[inference_first]["parent"] = repeat_id
+    say_id = b.add(
+        "looks_say", inputs={"MESSAGE": variable("Output", variables)}
+    )
+    blocks[inference_last]["next"] = None
+    blocks[say_id]["parent"] = repeat_id
+    blocks[repeat_id]["next"] = say_id
 
     costume = (
         '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48">'
@@ -718,13 +819,1001 @@ def load_checkpoint(
     return [word for _, word in ordered], vectors
 
 
-def build_project(words: list[str], vectors: list[list[float]]) -> dict:
+def project_checkpoint_weights(
+    checkpoint_path: Path,
+    vocab_path: Path,
+    vocab_limit: int,
+    dimensions: int,
+    feedforward: int,
+    context_length: int,
+) -> tuple[list[str], dict[str, list[float]], int, int]:
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError("Install PyTorch to read the checkpoint.") from exc
+
+    checkpoint = torch.load(
+        checkpoint_path, map_location="cpu", weights_only=True
+    )
+    state = checkpoint.get("model") if isinstance(checkpoint, dict) else None
+    if not isinstance(state, dict):
+        raise ValueError("Checkpoint must contain a model state_dict.")
+
+    with vocab_path.open(encoding="utf-8") as vocab_file:
+        vocab = json.load(vocab_file)
+    if not isinstance(vocab, dict):
+        raise ValueError("Vocabulary JSON must be a word-to-ID object.")
+    id_to_word = {token_id: word for word, token_id in vocab.items()}
+    selected_ids = sorted(token_id for token_id in id_to_word if token_id != 0)
+    selected_ids = selected_ids[:vocab_limit]
+    if len(selected_ids) < 2 or id_to_word[selected_ids[0]] != "<UNK>":
+        raise ValueError("Vocabulary must have <UNK> as token ID 1.")
+
+    token_embedding = state["token_embedding.weight"]
+    original_vocab, original_dimensions = token_embedding.shape
+    if dimensions % 8 or dimensions > original_dimensions:
+        raise ValueError("Reduced width must be a multiple of 8 up to 256.")
+    if feedforward > state["blocks.0.ffn.net.0.weight"].shape[0]:
+        raise ValueError("Reduced feed-forward width exceeds the checkpoint.")
+    if context_length > state["position_embedding.weight"].shape[0]:
+        raise ValueError("Context length exceeds the checkpoint.")
+    if max(selected_ids) >= original_vocab:
+        raise ValueError("Vocabulary IDs exceed the checkpoint embedding table.")
+
+    heads = 8
+    original_head_width = original_dimensions // heads
+    reduced_head_width = dimensions // heads
+    channels = [
+        head * original_head_width + offset
+        for head in range(heads)
+        for offset in range(reduced_head_width)
+    ]
+    hidden = [
+        round(index * (state["blocks.0.ffn.net.0.weight"].shape[0] - 1)
+              / max(feedforward - 1, 1))
+        for index in range(feedforward)
+    ]
+
+    def as_list(tensor: object) -> list[float]:
+        values = tensor.detach().to(dtype=torch.float32).reshape(-1).tolist()
+        if any(not math.isfinite(value) for value in values):
+            raise ValueError("Checkpoint contains non-finite weights.")
+        return values
+
+    weights: dict[str, list[float]] = {
+        "embedding": as_list(token_embedding[selected_ids][:, channels]),
+        "position": as_list(
+            state["position_embedding.weight"][:context_length][:, channels]
+        ),
+        "final_norm_weight": as_list(state["ln_final.weight"][channels]),
+        "final_norm_bias": as_list(state["ln_final.bias"][channels]),
+    }
+    for layer in range(8):
+        prefix = f"blocks.{layer}."
+        qkv_rows = (
+            channels
+            + [original_dimensions + index for index in channels]
+            + [2 * original_dimensions + index for index in channels]
+        )
+        weights.update(
+            {
+                f"layer{layer}_ln1_weight": as_list(
+                    state[prefix + "ln1.weight"][channels]
+                ),
+                f"layer{layer}_ln1_bias": as_list(
+                    state[prefix + "ln1.bias"][channels]
+                ),
+                f"layer{layer}_qkv_weight": as_list(
+                    state[prefix + "attention.qkv.weight"][qkv_rows][:, channels]
+                ),
+                f"layer{layer}_qkv_bias": as_list(
+                    state[prefix + "attention.qkv.bias"][qkv_rows]
+                ),
+                f"layer{layer}_proj_weight": as_list(
+                    state[prefix + "attention.proj.weight"][channels][:, channels]
+                ),
+                f"layer{layer}_proj_bias": as_list(
+                    state[prefix + "attention.proj.bias"][channels]
+                ),
+                f"layer{layer}_ln2_weight": as_list(
+                    state[prefix + "ln2.weight"][channels]
+                ),
+                f"layer{layer}_ln2_bias": as_list(
+                    state[prefix + "ln2.bias"][channels]
+                ),
+                f"layer{layer}_ff1_weight": as_list(
+                    state[prefix + "ffn.net.0.weight"][hidden][:, channels]
+                ),
+                f"layer{layer}_ff1_bias": as_list(
+                    state[prefix + "ffn.net.0.bias"][hidden]
+                ),
+                f"layer{layer}_ff2_weight": as_list(
+                    state[prefix + "ffn.net.2.weight"][channels][:, hidden]
+                ),
+                f"layer{layer}_ff2_bias": as_list(
+                    state[prefix + "ffn.net.2.bias"][channels]
+                ),
+            }
+        )
+
+    return [id_to_word[token_id] for token_id in selected_ids], weights, heads, 8
+
+
+def build_full_sprite(
+    words: list[str],
+    weights: dict[str, list[float]],
+    generation_length: int,
+    dimensions: int,
+    feedforward: int,
+    context_length: int,
+    heads: int,
+    layer_count: int,
+) -> dict:
+    variables_names = [
+        "Prompt",
+        "Current word",
+        "Character",
+        "Output",
+        "Current token",
+        "Position",
+        "Token position",
+        "Dimension",
+        "Row",
+        "Column",
+        "Inner",
+        "Accumulator",
+        "Mean",
+        "Variance",
+        "Standard deviation",
+        "Temporary value",
+        "Total weight",
+        "Head",
+        "Key position",
+        "Candidate",
+        "Best score",
+        "Best token",
+        "Next token",
+        "Random threshold",
+        "Cumulative weight",
+    ]
+    activation_names = [
+        "History",
+        "Hidden",
+        "Norm1",
+        "QKV",
+        "Scores",
+        "Attended",
+        "Projected",
+        "Hidden2",
+        "Norm2",
+        "FF1",
+        "FF2",
+        "Logits",
+    ]
+    variables = {name: uuid.uuid4().hex for name in variables_names}
+    lists = {name: uuid.uuid4().hex for name in activation_names}
+    lists["Vocabulary"] = uuid.uuid4().hex
+    weight_labels = {key: key.replace("_", " ")[:40] for key in weights}
+    for key in weights:
+        lists[key] = uuid.uuid4().hex
+    blocks: dict[str, dict] = {}
+    scratch_variables = {
+        variables[name]: [name, 0] for name in variables_names
+    }
+    scratch_lists: dict[str, list] = {
+        lists[name]: [name, []] for name in activation_names
+    }
+    scratch_lists[lists["Vocabulary"]] = ["Vocabulary", words]
+    for key, values in weights.items():
+        scratch_lists[lists[key]] = [
+            weight_labels[key],
+            [round(value, 6) for value in values],
+        ]
+    builder = BlockBuilder(blocks, variables, lists)
+
+    def v(name: str) -> Expression:
+        return variable(name, variables)
+
+    def item(name: str, index: object) -> Expression:
+        return list_item(name, index, lists)
+
+    def w(name: str, index: object) -> Expression:
+        return list_item(name, index, lists)
+
+    def add(left: object, right: object) -> Expression:
+        return operator("operator_add", left, right)
+
+    def subtract(left: object, right: object) -> Expression:
+        return operator("operator_subtract", left, right)
+
+    def multiply(left: object, right: object) -> Expression:
+        return operator("operator_multiply", left, right)
+
+    def divide(left: object, right: object) -> Expression:
+        return operator("operator_divide", left, right)
+
+    def make_index(row: object, width: int, column: object) -> Expression:
+        return add(multiply(subtract(row, number(1)), number(width)), column)
+
+    def weight_name(layer: int, suffix: str) -> str:
+        return f"layer{layer}_{suffix}"
+
+    def matrix_multiply(
+        body: BlockBuilder,
+        input_name: str,
+        output_name: str,
+        matrix_key: str,
+        bias_key: str,
+        output_width: int,
+        input_width: int,
+    ) -> None:
+        body.delete_all(output_name)
+        body.set_variable("Token position", number(1))
+
+        def process_token(token_body: BlockBuilder) -> None:
+            token_body.set_variable("Row", number(1))
+
+            def process_row(row_body: BlockBuilder) -> None:
+                row_body.set_variable(
+                    "Accumulator", w(bias_key, v("Row"))
+                )
+                row_body.set_variable("Inner", number(1))
+
+                def accumulate(inner_body: BlockBuilder) -> None:
+                    input_index = make_index(
+                        v("Token position"), input_width, v("Inner")
+                    )
+                    matrix_index = make_index(
+                        v("Row"), input_width, v("Inner")
+                    )
+                    inner_body.change_variable(
+                        "Accumulator",
+                        multiply(
+                            item(input_name, input_index),
+                            w(matrix_key, matrix_index),
+                        ),
+                    )
+                    inner_body.change_variable("Inner", number(1))
+
+                row_body.repeat(number(input_width), accumulate)
+                row_body.add_to_list(output_name, v("Accumulator"))
+                row_body.change_variable("Row", number(1))
+
+            token_body.repeat(number(output_width), process_row)
+            token_body.change_variable("Token position", number(1))
+
+        body.repeat(list_length("History", lists), process_token)
+
+    def layer_norm(
+        body: BlockBuilder,
+        input_name: str,
+        output_name: str,
+        gamma_key: str,
+        beta_key: str,
+        last_only: bool = False,
+    ) -> None:
+        body.delete_all(output_name)
+        if last_only:
+            body.set_variable("Token position", list_length("History", lists))
+        else:
+            body.set_variable("Token position", number(1))
+        token_count: object = number(1) if last_only else list_length(
+            "History", lists
+        )
+
+        def normalize_token(token_body: BlockBuilder) -> None:
+            token_body.set_variable("Mean", number(0))
+            token_body.set_variable("Dimension", number(1))
+
+            def sum_values(inner: BlockBuilder) -> None:
+                input_index = make_index(
+                    v("Token position"), dimensions, v("Dimension")
+                )
+                inner.change_variable("Mean", item(input_name, input_index))
+                inner.change_variable("Dimension", number(1))
+
+            token_body.repeat(number(dimensions), sum_values)
+            token_body.set_variable(
+                "Mean", divide(v("Mean"), number(dimensions))
+            )
+            token_body.set_variable("Variance", number(0))
+            token_body.set_variable("Dimension", number(1))
+
+            def sum_variance(inner: BlockBuilder) -> None:
+                input_index = make_index(
+                    v("Token position"), dimensions, v("Dimension")
+                )
+                inner.set_variable(
+                    "Temporary value",
+                    subtract(item(input_name, input_index), v("Mean")),
+                )
+                inner.change_variable(
+                    "Variance",
+                    multiply(v("Temporary value"), v("Temporary value")),
+                )
+                inner.change_variable("Dimension", number(1))
+
+            token_body.repeat(number(dimensions), sum_variance)
+            token_body.set_variable(
+                "Standard deviation",
+                mathop(
+                    "sqrt",
+                    add(
+                        divide(v("Variance"), number(dimensions)),
+                        number(0.00001),
+                    ),
+                ),
+            )
+            token_body.set_variable("Dimension", number(1))
+
+            def normalize_dimension(inner: BlockBuilder) -> None:
+                input_index = make_index(
+                    v("Token position"), dimensions, v("Dimension")
+                )
+                normalized = divide(
+                    subtract(item(input_name, input_index), v("Mean")),
+                    v("Standard deviation"),
+                )
+                inner.add_to_list(
+                    output_name,
+                    add(
+                        multiply(normalized, w(gamma_key, v("Dimension"))),
+                        w(beta_key, v("Dimension")),
+                    ),
+                )
+                inner.change_variable("Dimension", number(1))
+
+            token_body.repeat(number(dimensions), normalize_dimension)
+            if not last_only:
+                token_body.change_variable("Token position", number(1))
+
+        body.repeat(token_count, normalize_token)
+
+    def residual(
+        body: BlockBuilder, left_name: str, right_name: str, output_name: str
+    ) -> None:
+        body.delete_all(output_name)
+        body.set_variable("Position", number(1))
+
+        def add_residual(inner: BlockBuilder) -> None:
+            inner.add_to_list(
+                output_name,
+                add(
+                    item(left_name, v("Position")),
+                    item(right_name, v("Position")),
+                ),
+            )
+            inner.change_variable("Position", number(1))
+
+        body.repeat(list_length(left_name, lists), add_residual)
+
+    def attention(body: BlockBuilder, layer: int) -> None:
+        qkv_key = weight_name(layer, "qkv_weight")
+        qkv_bias = weight_name(layer, "qkv_bias")
+        matrix_multiply(
+            body,
+            "Norm1",
+            "QKV",
+            qkv_key,
+            qkv_bias,
+            dimensions * 3,
+            dimensions,
+        )
+        body.delete_all("Attended")
+        body.set_variable("Token position", number(1))
+        head_width = dimensions // heads
+
+        def attend_token(token_body: BlockBuilder) -> None:
+            token_body.set_variable("Head", number(1))
+
+            def attend_head(head_body: BlockBuilder) -> None:
+                head_body.delete_all("Scores")
+                head_body.set_variable("Total weight", number(0))
+                head_body.set_variable("Key position", number(1))
+
+                def score_key(key_body: BlockBuilder) -> None:
+                    key_body.set_variable("Accumulator", number(0))
+                    key_body.set_variable("Dimension", number(1))
+
+                    def dot_product(dot: BlockBuilder) -> None:
+                        head_offset = multiply(
+                            subtract(v("Head"), number(1)),
+                            number(head_width),
+                        )
+                        query_index = add(
+                            multiply(
+                                subtract(v("Token position"), number(1)),
+                                number(3 * dimensions),
+                            ),
+                            add(
+                                head_offset,
+                                v("Dimension"),
+                            ),
+                        )
+                        key_index = add(
+                            multiply(
+                                subtract(v("Key position"), number(1)),
+                                number(3 * dimensions),
+                            ),
+                            add(
+                                number(dimensions),
+                                add(head_offset, v("Dimension")),
+                            ),
+                        )
+                        dot.change_variable(
+                            "Accumulator",
+                            multiply(
+                                item("QKV", query_index),
+                                item("QKV", key_index),
+                            ),
+                        )
+                        dot.change_variable("Dimension", number(1))
+
+                    key_body.repeat(number(head_width), dot_product)
+                    key_body.set_variable(
+                        "Temporary value",
+                        mathop(
+                            "e ^",
+                            divide(
+                                v("Accumulator"),
+                                mathop("sqrt", number(head_width)),
+                            ),
+                        ),
+                    )
+                    key_body.add_to_list("Scores", v("Temporary value"))
+                    key_body.change_variable(
+                        "Total weight", v("Temporary value")
+                    )
+                    key_body.change_variable("Key position", number(1))
+
+                head_body.repeat(v("Token position"), score_key)
+                head_body.set_variable("Dimension", number(1))
+
+                def compute_head_dimension(dim_body: BlockBuilder) -> None:
+                    dim_body.set_variable("Accumulator", number(0))
+                    dim_body.set_variable("Key position", number(1))
+
+                    def accumulate_value(value_body: BlockBuilder) -> None:
+                        value_index = add(
+                            multiply(
+                                subtract(v("Key position"), number(1)),
+                                number(3 * dimensions),
+                            ),
+                            add(
+                                number(2 * dimensions),
+                                add(
+                                    multiply(
+                                        subtract(v("Head"), number(1)),
+                                        number(head_width),
+                                    ),
+                                    v("Dimension"),
+                                ),
+                            ),
+                        )
+                        value_body.change_variable(
+                            "Accumulator",
+                            multiply(
+                                divide(
+                                    item("Scores", v("Key position")),
+                                    v("Total weight"),
+                                ),
+                                item("QKV", value_index),
+                            ),
+                        )
+                        value_body.change_variable("Key position", number(1))
+
+                    dim_body.repeat(v("Token position"), accumulate_value)
+                    dim_body.add_to_list("Attended", v("Accumulator"))
+                    dim_body.change_variable("Dimension", number(1))
+
+                head_body.repeat(number(head_width), compute_head_dimension)
+                head_body.change_variable("Head", number(1))
+
+            token_body.repeat(number(heads), attend_head)
+            token_body.change_variable("Token position", number(1))
+
+        body.repeat(list_length("History", lists), attend_token)
+
+        matrix_multiply(
+            body,
+            "Attended",
+            "Projected",
+            weight_name(layer, "proj_weight"),
+            weight_name(layer, "proj_bias"),
+            dimensions,
+            dimensions,
+        )
+
+    builder.add("event_whenflagclicked", top_level=True)
+    for list_name in activation_names:
+        builder.delete_all(list_name)
+    builder.set_variable("Output", text(""))
+    builder.add(
+        "sensing_askandwait",
+        inputs={"QUESTION": text("Enter a story prompt (up to 16 words):")},
+    )
+    builder.set_variable("Prompt", Expression("sensing_answer"))
+    builder.set_variable("Current word", text(""))
+    builder.set_variable("Position", number(1))
+
+    def save_word(body: BlockBuilder) -> None:
+        def save_nonempty(inner: BlockBuilder) -> None:
+            inner.set_variable(
+                "Current token",
+                Expression(
+                    "data_itemnumoflist",
+                    inputs={"ITEM": v("Current word")},
+                    fields={"LIST": ["Vocabulary", lists["Vocabulary"]]},
+                ),
+            )
+
+            def use_unknown(unknown: BlockBuilder) -> None:
+                unknown.set_variable("Current token", number(1))
+
+            inner.conditional(
+                Expression(
+                    "operator_lt",
+                    inputs={
+                        "OPERAND1": v("Current token"),
+                        "OPERAND2": number(1),
+                    },
+                ),
+                use_unknown,
+            )
+            inner.add_to_list("History", v("Current token"))
+
+            def start_output(output: BlockBuilder) -> None:
+                output.set_variable("Output", v("Current word"))
+
+            def append_output(output: BlockBuilder) -> None:
+                output.set_variable(
+                    "Output",
+                    Expression(
+                        "operator_join",
+                        inputs={
+                            "STRING1": v("Output"),
+                            "STRING2": Expression(
+                                "operator_join",
+                                inputs={
+                                    "STRING1": text(" "),
+                                    "STRING2": v("Current word"),
+                                },
+                            ),
+                        },
+                    ),
+                )
+
+            inner.conditional(
+                Expression(
+                    "operator_equals",
+                    inputs={
+                        "OPERAND1": list_length("History", lists),
+                        "OPERAND2": number(1),
+                    },
+                ),
+                start_output,
+            )
+            inner.conditional(
+                Expression(
+                    "operator_gt",
+                    inputs={
+                        "OPERAND1": list_length("History", lists),
+                        "OPERAND2": number(1),
+                    },
+                ),
+                append_output,
+            )
+
+        body.conditional(
+            Expression(
+                "operator_not",
+                inputs={
+                    "OPERAND": Expression(
+                        "operator_equals",
+                        inputs={
+                            "OPERAND1": v("Current word"),
+                            "OPERAND2": text(""),
+                        },
+                    )
+                },
+            ),
+            save_nonempty,
+        )
+        body.set_variable("Current word", text(""))
+
+    def scan_prompt(body: BlockBuilder) -> None:
+        body.set_variable(
+            "Character",
+            Expression(
+                "operator_letter_of",
+                inputs={
+                    "LETTER": v("Position"),
+                    "STRING": v("Prompt"),
+                },
+            ),
+        )
+        delimiters: object | None = None
+        for punctuation in (" ", ".", ",", "!", "?", ";", ":", "'", '"', "-"):
+            equals = Expression(
+                "operator_equals",
+                inputs={
+                    "OPERAND1": v("Character"),
+                    "OPERAND2": text(punctuation),
+                },
+            )
+            delimiters = (
+                equals
+                if delimiters is None
+                else Expression(
+                    "operator_or",
+                    inputs={"OPERAND1": delimiters, "OPERAND2": equals},
+                )
+            )
+
+        def on_delimiter(inner: BlockBuilder) -> None:
+            save_word(inner)
+
+        def on_character(inner: BlockBuilder) -> None:
+            inner.set_variable(
+                "Current word",
+                Expression(
+                    "operator_join",
+                    inputs={
+                        "STRING1": v("Current word"),
+                        "STRING2": v("Character"),
+                    },
+                ),
+            )
+
+        body.conditional(delimiters, on_delimiter)
+        body.conditional(
+            Expression("operator_not", inputs={"OPERAND": delimiters}),
+            on_character,
+        )
+        body.change_variable("Position", number(1))
+
+    builder.repeat_until(
+        Expression(
+            "operator_or",
+            inputs={
+                "OPERAND1": Expression(
+                    "operator_gt",
+                    inputs={
+                        "OPERAND1": v("Position"),
+                        "OPERAND2": Expression(
+                            "operator_length",
+                            inputs={"STRING": v("Prompt")},
+                        ),
+                    },
+                ),
+                "OPERAND2": Expression(
+                    "operator_not",
+                    inputs={
+                        "OPERAND": Expression(
+                            "operator_lt",
+                            inputs={
+                                "OPERAND1": list_length("History", lists),
+                                "OPERAND2": number(context_length),
+                            },
+                        )
+                    },
+                ),
+            },
+        ),
+        scan_prompt,
+    )
+    save_word(builder)
+    builder.set_variable("Position", number(1))
+
+    def use_unknown_if_empty(body: BlockBuilder) -> None:
+        body.add_to_list("History", number(1))
+
+    builder.conditional(
+        Expression(
+            "operator_equals",
+            inputs={
+                "OPERAND1": list_length("History", lists),
+                "OPERAND2": number(0),
+            },
+        ),
+        use_unknown_if_empty,
+    )
+
+    def generate_token(body: BlockBuilder) -> None:
+        body.delete_all("Hidden")
+        body.set_variable("Token position", number(1))
+
+        def embed_token(token_body: BlockBuilder) -> None:
+            token_body.set_variable("Dimension", number(1))
+
+            def embed_dimension(dim_body: BlockBuilder) -> None:
+                token_index = make_index(
+                    item("History", v("Token position")),
+                    dimensions,
+                    v("Dimension"),
+                )
+                position_index = make_index(
+                    v("Token position"), dimensions, v("Dimension")
+                )
+                dim_body.add_to_list(
+                    "Hidden",
+                    add(
+                        w("embedding", token_index),
+                        w("position", position_index),
+                    ),
+                )
+                dim_body.change_variable("Dimension", number(1))
+
+            token_body.repeat(number(dimensions), embed_dimension)
+            token_body.change_variable("Token position", number(1))
+
+        body.repeat(list_length("History", lists), embed_token)
+
+        for layer in range(layer_count):
+            norm1 = weight_name(layer, "ln1_weight")
+            norm1b = weight_name(layer, "ln1_bias")
+            qkv = weight_name(layer, "qkv_weight")
+            qkvb = weight_name(layer, "qkv_bias")
+            proj = weight_name(layer, "proj_weight")
+            projb = weight_name(layer, "proj_bias")
+            norm2 = weight_name(layer, "ln2_weight")
+            norm2b = weight_name(layer, "ln2_bias")
+            ff1 = weight_name(layer, "ff1_weight")
+            ff1b = weight_name(layer, "ff1_bias")
+            ff2 = weight_name(layer, "ff2_weight")
+            ff2b = weight_name(layer, "ff2_bias")
+            layer_norm(body, "Hidden", "Norm1", norm1, norm1b)
+            attention(body, layer)
+            residual(body, "Hidden", "Projected", "Hidden2")
+            layer_norm(body, "Hidden2", "Norm2", norm2, norm2b)
+            matrix_multiply(body, "Norm2", "FF1", ff1, ff1b, feedforward, dimensions)
+
+            body.set_variable("Position", number(1))
+
+            def apply_gelu(inner: BlockBuilder) -> None:
+                inner.set_variable(
+                    "Temporary value", item("FF1", v("Position"))
+                )
+                inner.replace_list_item(
+                    "FF1",
+                    v("Position"),
+                    divide(
+                        v("Temporary value"),
+                        add(
+                            number(1),
+                            mathop(
+                                "e ^",
+                                multiply(
+                                    number(-1.702), v("Temporary value")
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+                inner.change_variable("Position", number(1))
+
+            body.repeat(list_length("FF1", lists), apply_gelu)
+            matrix_multiply(body, "FF1", "FF2", ff2, ff2b, dimensions, feedforward)
+            residual(body, "Hidden2", "FF2", "Hidden")
+
+        layer_norm(
+            body,
+            "Hidden",
+            "Logits",
+            "final_norm_weight",
+            "final_norm_bias",
+            last_only=True,
+        )
+        body.delete_all("Scores")
+        body.set_variable("Candidate", number(2))
+
+        def score_token(inner: BlockBuilder) -> None:
+            inner.set_variable("Accumulator", number(0))
+            inner.set_variable("Dimension", number(1))
+
+            def sum_logit(dim_body: BlockBuilder) -> None:
+                embedding_index = make_index(
+                    v("Candidate"), dimensions, v("Dimension")
+                )
+                dim_body.change_variable(
+                    "Accumulator",
+                    multiply(
+                        item("Logits", v("Dimension")),
+                        w("embedding", embedding_index),
+                    ),
+                )
+                dim_body.change_variable("Dimension", number(1))
+
+            inner.repeat(number(dimensions), sum_logit)
+
+            def penalize_seen(seen: BlockBuilder) -> None:
+                seen.change_variable("Accumulator", number(-1000))
+
+            inner.conditional(
+                Expression(
+                    "operator_gt",
+                    inputs={
+                        "OPERAND1": Expression(
+                            "data_itemnumoflist",
+                            inputs={"ITEM": v("Candidate")},
+                            fields={"LIST": ["History", lists["History"]]},
+                        ),
+                        "OPERAND2": number(0),
+                    },
+                ),
+                penalize_seen,
+            )
+            inner.add_to_list("Scores", v("Accumulator"))
+            inner.change_variable("Candidate", number(1))
+
+        body.repeat(number(len(words) - 1), score_token)
+        body.set_variable("Best score", number(-1_000_000))
+        body.set_variable("Best token", number(2))
+        body.set_variable("Candidate", number(2))
+        body.set_variable("Position", number(1))
+
+        def choose_token(inner: BlockBuilder) -> None:
+            inner.set_variable("Temporary value", item("Scores", v("Position")))
+
+            def keep_candidate(best: BlockBuilder) -> None:
+                best.set_variable("Best score", v("Temporary value"))
+                best.set_variable("Best token", v("Candidate"))
+
+            inner.conditional(
+                Expression(
+                    "operator_gt",
+                    inputs={
+                        "OPERAND1": v("Temporary value"),
+                        "OPERAND2": v("Best score"),
+                    },
+                ),
+                keep_candidate,
+            )
+            inner.change_variable("Candidate", number(1))
+            inner.change_variable("Position", number(1))
+
+        body.repeat(number(len(words) - 1), choose_token)
+        body.add_to_list("History", v("Best token"))
+        body.set_variable(
+            "Output",
+            Expression(
+                "operator_join",
+                inputs={
+                    "STRING1": v("Output"),
+                    "STRING2": Expression(
+                        "operator_join",
+                        inputs={
+                            "STRING1": text(" "),
+                            "STRING2": item("Vocabulary", v("Best token")),
+                        },
+                    ),
+                },
+            ),
+        )
+        body.add("looks_say", inputs={"MESSAGE": v("Output")})
+
+        def trim_history(inner: BlockBuilder) -> None:
+            inner.delete_list_item("History", number(1))
+
+        body.conditional(
+            Expression(
+                "operator_gt",
+                inputs={
+                    "OPERAND1": list_length("History", lists),
+                    "OPERAND2": number(context_length),
+                },
+            ),
+            trim_history,
+        )
+
+    builder.repeat(number(generation_length), generate_token)
+    return {
+        "isStage": False,
+        "name": "TinyGPT Scratch",
+        "variables": scratch_variables,
+        "lists": scratch_lists,
+        "broadcasts": {},
+        "blocks": blocks,
+        "comments": {},
+        "currentCostume": 0,
+        "costumes": [
+            {
+                "name": "costume1",
+                "bitmapResolution": 1,
+                "dataFormat": "svg",
+                "assetId": "0750d04634f9ffb876fe719da9b14ee6",
+                "md5ext": "0750d04634f9ffb876fe719da9b14ee6.svg",
+                "rotationCenterX": 24,
+                "rotationCenterY": 24,
+            }
+        ],
+        "sounds": [],
+        "volume": 100,
+        "layerOrder": 1,
+        "visible": True,
+        "x": 0,
+        "y": 0,
+        "size": 100,
+        "direction": 90,
+        "draggable": False,
+        "rotationStyle": "all around",
+    }
+
+
+def build_project(
+    words: list[str], vectors: list[list[float]], generation_length: int
+) -> dict:
     if not words or len(words) != len(vectors):
         raise ValueError("Words and embedding vectors must have equal non-zero size.")
     dimensions = len(vectors[0])
     if dimensions < 1 or any(len(vector) != dimensions for vector in vectors):
         raise ValueError("All embedding vectors must have the same non-zero size.")
-    sprite = build_sprite(words, vectors)
+    sprite = build_sprite(words, vectors, generation_length)
+    backdrop = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360">'
+        '<rect width="480" height="360" fill="#ffffff"/></svg>'
+    )
+    backdrop_id = hashlib.md5(backdrop.encode("utf-8")).hexdigest()
+    stage = {
+        "isStage": True,
+        "name": "Stage",
+        "variables": {},
+        "lists": {},
+        "broadcasts": {},
+        "blocks": {},
+        "comments": {},
+        "currentCostume": 0,
+        "costumes": [
+            {
+                "name": "backdrop1",
+                "bitmapResolution": 1,
+                "dataFormat": "svg",
+                "assetId": backdrop_id,
+                "md5ext": f"{backdrop_id}.svg",
+                "rotationCenterX": 240,
+                "rotationCenterY": 180,
+            }
+        ],
+        "sounds": [],
+        "volume": 100,
+        "layerOrder": 0,
+        "tempo": 60,
+        "videoTransparency": 50,
+        "videoState": "on",
+        "textToSpeechLanguage": None,
+    }
+    return {
+        "targets": [stage, sprite],
+        "monitors": [],
+        "extensions": [],
+        "meta": {"semver": "3.0.0", "vm": "0.2.0", "agent": "Scratch"},
+    }
+
+
+def build_full_project(
+    words: list[str],
+    weights: dict[str, list[float]],
+    generation_length: int,
+    dimensions: int,
+    feedforward: int,
+    context_length: int,
+    heads: int,
+    layer_count: int,
+) -> dict:
+    if generation_length < 1:
+        raise ValueError("Generation length must be positive.")
+    if len(words) < 3 or words[0] != "<UNK>":
+        raise ValueError("A Scratch model needs <UNK> and at least two words.")
+    sprite = build_full_sprite(
+        words,
+        weights,
+        generation_length,
+        dimensions,
+        feedforward,
+        context_length,
+        heads,
+        layer_count,
+    )
     backdrop = (
         '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360">'
         '<rect width="480" height="360" fill="#ffffff"/></svg>'
@@ -767,6 +1856,17 @@ def build_project(words: list[str], vectors: list[list[float]]) -> dict:
 
 
 def write_sb3(project: dict, output_path: Path) -> None:
+    for target in project["targets"]:
+        for list_id, list_data in target["lists"].items():
+            if not isinstance(list_data, list) or len(list_data) != 2:
+                raise ValueError(
+                    f"Scratch list {list_id!r} must be [name, contents]."
+                )
+            if len(list_data[1]) > 200_000:
+                raise ValueError(
+                    f"Scratch list {list_data[0]!r} exceeds Scratch's "
+                    "200,000-item limit."
+                )
     project_json = json.dumps(
         project, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
@@ -798,35 +1898,62 @@ def write_sb3(project: dict, output_path: Path) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Export a tiny, interactive attention demo as a Scratch .sb3."
+        description=(
+            "Export a reduced-width, full-depth TinyGPT transformer as a "
+            "Scratch .sb3."
+        )
     )
     parser.add_argument("--checkpoint", type=Path, default=Path("tinygpt.pt"))
     parser.add_argument("--vocab", type=Path, default=Path("vocab.json"))
     parser.add_argument("--output", type=Path, default=Path("tinygpt_scratch_demo.sb3"))
-    parser.add_argument("--max-tokens", type=int, default=24)
-    parser.add_argument("--dimensions", type=int, default=4)
+    parser.add_argument("--max-tokens", type=int, default=256)
+    parser.add_argument("--dimensions", type=int, default=32)
+    parser.add_argument("--feedforward", type=int, default=128)
+    parser.add_argument("--context-length", type=int, default=16)
+    parser.add_argument("--generation-length", type=int, default=64)
     args = parser.parse_args()
-    if args.max_tokens < 2:
-        parser.error("--max-tokens must be at least 2 (including <UNK>).")
-    if args.dimensions < 1:
-        parser.error("--dimensions must be positive.")
+    if args.max_tokens < 3:
+        parser.error("--max-tokens must be at least 3 (including <UNK>).")
+    if args.dimensions < 8 or args.dimensions % 8:
+        parser.error("--dimensions must be a positive multiple of 8.")
+    if args.feedforward < 1:
+        parser.error("--feedforward must be positive.")
+    if not 1 <= args.context_length <= 128:
+        parser.error("--context-length must be between 1 and 128.")
+    if not 1 <= args.generation_length <= 128:
+        parser.error("--generation-length must be between 1 and 128.")
     return args
 
 
 def main() -> None:
     args = parse_args()
-    words, vectors = load_checkpoint(
-        args.checkpoint, args.vocab, args.max_tokens, args.dimensions
+    words, weights, heads, layers = project_checkpoint_weights(
+        args.checkpoint,
+        args.vocab,
+        args.max_tokens,
+        args.dimensions,
+        args.feedforward,
+        args.context_length,
     )
-    project = build_project(words, vectors)
+    project = build_full_project(
+        words,
+        weights,
+        args.generation_length,
+        args.dimensions,
+        args.feedforward,
+        args.context_length,
+        heads,
+        layers,
+    )
     write_sb3(project, args.output)
     print(
-        f"Created {args.output} with {len(words)} vocabulary entries and "
-        f"{len(vectors[0])} embedding dimensions."
+        f"Created {args.output} with {layers} layers, {heads} heads, "
+        f"{args.dimensions} channels, {args.feedforward} FFN units, "
+        f"{len(words)} vocabulary tokens, and {args.generation_length} generated tokens."
     )
     print(
-        "Note: the project predicts one token with embedding-only attention; "
-        "it does not reproduce the full TinyGPT transformer."
+        "All transformer layers are retained; width, FFN, context, and "
+        "vocabulary are reduced to keep the Scratch project within runtime limits."
     )
 
 
