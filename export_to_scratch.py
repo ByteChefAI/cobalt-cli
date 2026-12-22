@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""Export a small, interactive Scratch attention demo from a TinyGPT checkpoint.
+"""Export a Scratch-runnable projection of TinyGPT's transformer checkpoint.
 
-This is intentionally a toy reduction, not a faithful port of TinyGPT: the
-Scratch project keeps a small slice of the token embeddings and implements
-single-query scaled dot-product attention over those embeddings. It omits the
-Transformer's learned projections, feed-forward layers, and most vocabulary.
-The Scratch sprite accepts one space-separated prompt, then generates a short
-continuation automatically without asking for another prompt.
+The defaults preserve the checkpoint's width, feed-forward layer, depth, and
+heads while limiting context and vocabulary to fit Scratch's runtime and file
+limits. Command-line options can reduce the model further.
 """
 
 from __future__ import annotations
@@ -966,6 +963,7 @@ def build_full_sprite(
         "Variance",
         "Standard deviation",
         "Temporary value",
+        "Temporary weight",
         "Total weight",
         "Head",
         "Key position",
@@ -993,9 +991,14 @@ def build_full_sprite(
     variables = {name: uuid.uuid4().hex for name in variables_names}
     lists = {name: uuid.uuid4().hex for name in activation_names}
     lists["Vocabulary"] = uuid.uuid4().hex
-    weight_labels = {key: key.replace("_", " ")[:40] for key in weights}
-    for key in weights:
-        lists[key] = uuid.uuid4().hex
+    weight_shards: dict[str, list[tuple[str, int, int]]] = {}
+    for key, values in weights.items():
+        shards = []
+        for start in range(0, len(values), 200_000):
+            shard_key = f"{key}_{start // 200_000}"
+            lists[shard_key] = uuid.uuid4().hex
+            shards.append((shard_key, start, min(200_000, len(values) - start)))
+        weight_shards[key] = shards
     blocks: dict[str, dict] = {}
     scratch_variables = {
         variables[name]: [name, 0] for name in variables_names
@@ -1005,10 +1008,14 @@ def build_full_sprite(
     }
     scratch_lists[lists["Vocabulary"]] = ["Vocabulary", words]
     for key, values in weights.items():
-        scratch_lists[lists[key]] = [
-            weight_labels[key],
-            [round(value, 6) for value in values],
-        ]
+        for part, (shard_key, start, size) in enumerate(weight_shards[key]):
+            label = key.replace("_", " ")
+            if len(weight_shards[key]) > 1:
+                label = f"{label} {part + 1}"
+            scratch_lists[lists[shard_key]] = [
+                label[:40],
+                [round(value, 6) for value in values[start : start + size]],
+            ]
     builder = BlockBuilder(blocks, variables, lists)
 
     def v(name: str) -> Expression:
@@ -1018,7 +1025,60 @@ def build_full_sprite(
         return list_item(name, index, lists)
 
     def w(name: str, index: object) -> Expression:
-        return list_item(name, index, lists)
+        shard_key = weight_shards[name][0][0]
+        return list_item(shard_key, index, lists)
+
+    def matrix_weight(
+        body: BlockBuilder, key: str, index: object
+    ) -> object:
+        shards = weight_shards[key]
+        if len(shards) == 1:
+            return w(key, index)
+        body.set_variable("Temporary weight", number(0))
+        for shard_key, start, size in shards:
+            lower_bound = (
+                number(1)
+                if start == 0
+                else Expression(
+                    "operator_gt",
+                    inputs={
+                        "OPERAND1": index,
+                        "OPERAND2": number(start),
+                    },
+                )
+            )
+            upper_bound = Expression(
+                "operator_not",
+                inputs={
+                    "OPERAND": Expression(
+                        "operator_gt",
+                        inputs={
+                            "OPERAND1": index,
+                            "OPERAND2": number(start + size),
+                        },
+                    )
+                },
+            )
+            condition = (
+                upper_bound
+                if start == 0
+                else Expression(
+                    "operator_and",
+                    inputs={
+                        "OPERAND1": lower_bound,
+                        "OPERAND2": upper_bound,
+                    },
+                )
+            )
+
+            def load_shard(inner: BlockBuilder) -> None:
+                inner.set_variable(
+                    "Temporary weight",
+                    list_item(shard_key, subtract(index, number(start)), lists),
+                )
+
+            body.conditional(condition, load_shard)
+        return v("Temporary weight")
 
     def add(left: object, right: object) -> Expression:
         return operator("operator_add", left, right)
@@ -1066,11 +1126,14 @@ def build_full_sprite(
                     matrix_index = make_index(
                         v("Row"), input_width, v("Inner")
                     )
+                    matrix_value = matrix_weight(
+                        inner_body, matrix_key, matrix_index
+                    )
                     inner_body.change_variable(
                         "Accumulator",
                         multiply(
                             item(input_name, input_index),
-                            w(matrix_key, matrix_index),
+                            matrix_value,
                         ),
                     )
                     inner_body.change_variable("Inner", number(1))
@@ -1605,6 +1668,8 @@ def build_full_sprite(
             last_only=True,
         )
         body.delete_all("Scores")
+        body.set_variable("Best score", number(-1_000_000))
+        body.set_variable("Best token", number(2))
         body.set_variable("Candidate", number(2))
 
         def score_token(inner: BlockBuilder) -> None:
@@ -1643,37 +1708,112 @@ def build_full_sprite(
                 ),
                 penalize_seen,
             )
-            inner.add_to_list("Scores", v("Accumulator"))
-            inner.change_variable("Candidate", number(1))
 
-        body.repeat(number(len(words) - 1), score_token)
-        body.set_variable("Best score", number(-1_000_000))
-        body.set_variable("Best token", number(2))
-        body.set_variable("Candidate", number(2))
-        body.set_variable("Position", number(1))
-
-        def choose_token(inner: BlockBuilder) -> None:
-            inner.set_variable("Temporary value", item("Scores", v("Position")))
-
-            def keep_candidate(best: BlockBuilder) -> None:
-                best.set_variable("Best score", v("Temporary value"))
+            def update_maximum(best: BlockBuilder) -> None:
+                best.set_variable("Best score", v("Accumulator"))
                 best.set_variable("Best token", v("Candidate"))
 
             inner.conditional(
                 Expression(
                     "operator_gt",
                     inputs={
-                        "OPERAND1": v("Temporary value"),
+                        "OPERAND1": v("Accumulator"),
                         "OPERAND2": v("Best score"),
                     },
                 ),
-                keep_candidate,
+                update_maximum,
             )
+            inner.add_to_list("Scores", v("Accumulator"))
             inner.change_variable("Candidate", number(1))
+
+        body.repeat(number(len(words) - 1), score_token)
+        body.set_variable("Total weight", number(0))
+        body.set_variable("Position", number(1))
+
+        def normalize_logit(inner: BlockBuilder) -> None:
+            inner.set_variable(
+                "Temporary value",
+                mathop(
+                    "e ^",
+                    divide(
+                        subtract(item("Scores", v("Position")), v("Best score")),
+                        number(0.8),
+                    ),
+                ),
+            )
+            inner.replace_list_item(
+                "Scores", v("Position"), v("Temporary value")
+            )
+            inner.change_variable("Total weight", v("Temporary value"))
             inner.change_variable("Position", number(1))
 
-        body.repeat(number(len(words) - 1), choose_token)
-        body.add_to_list("History", v("Best token"))
+        body.repeat(number(len(words) - 1), normalize_logit)
+        body.set_variable(
+            "Random threshold",
+            Expression(
+                "operator_random",
+                inputs={"FROM": number(0), "TO": v("Total weight")},
+            ),
+        )
+        body.set_variable("Cumulative weight", number(0))
+        body.set_variable("Position", number(1))
+        body.set_variable("Candidate", number(2))
+        body.set_variable("Next token", number(0))
+
+        def sample_token(inner: BlockBuilder) -> None:
+            inner.change_variable(
+                "Cumulative weight", item("Scores", v("Position"))
+            )
+
+            def select_candidate(selected: BlockBuilder) -> None:
+                selected.set_variable("Next token", v("Candidate"))
+
+            inner.conditional(
+                Expression(
+                    "operator_and",
+                    inputs={
+                        "OPERAND1": Expression(
+                            "operator_not",
+                            inputs={
+                                "OPERAND": Expression(
+                                    "operator_gt",
+                                    inputs={
+                                        "OPERAND1": v("Random threshold"),
+                                        "OPERAND2": v("Cumulative weight"),
+                                    },
+                                )
+                            },
+                        ),
+                        "OPERAND2": Expression(
+                            "operator_equals",
+                            inputs={
+                                "OPERAND1": v("Next token"),
+                                "OPERAND2": number(0),
+                            },
+                        ),
+                    },
+                ),
+                select_candidate,
+            )
+            inner.change_variable("Position", number(1))
+            inner.change_variable("Candidate", number(1))
+
+        body.repeat(number(len(words) - 1), sample_token)
+
+        def use_best_if_needed(body2: BlockBuilder) -> None:
+            body2.set_variable("Next token", v("Best token"))
+
+        body.conditional(
+            Expression(
+                "operator_lt",
+                inputs={
+                    "OPERAND1": v("Next token"),
+                    "OPERAND2": number(2),
+                },
+            ),
+            use_best_if_needed,
+        )
+        body.add_to_list("History", v("Next token"))
         body.set_variable(
             "Output",
             Expression(
@@ -1684,7 +1824,7 @@ def build_full_sprite(
                         "operator_join",
                         inputs={
                             "STRING1": text(" "),
-                            "STRING2": item("Vocabulary", v("Best token")),
+                            "STRING2": item("Vocabulary", v("Next token")),
                         },
                     ),
                 },
@@ -1906,9 +2046,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint", type=Path, default=Path("tinygpt.pt"))
     parser.add_argument("--vocab", type=Path, default=Path("vocab.json"))
     parser.add_argument("--output", type=Path, default=Path("tinygpt_scratch_demo.sb3"))
-    parser.add_argument("--max-tokens", type=int, default=256)
-    parser.add_argument("--dimensions", type=int, default=32)
-    parser.add_argument("--feedforward", type=int, default=128)
+    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--dimensions", type=int, default=256)
+    parser.add_argument("--feedforward", type=int, default=1024)
     parser.add_argument("--context-length", type=int, default=16)
     parser.add_argument("--generation-length", type=int, default=64)
     args = parser.parse_args()
@@ -1952,8 +2092,8 @@ def main() -> None:
         f"{len(words)} vocabulary tokens, and {args.generation_length} generated tokens."
     )
     print(
-        "All transformer layers are retained; width, FFN, context, and "
-        "vocabulary are reduced to keep the Scratch project within runtime limits."
+        "All 8 layers and 8 heads are retained. Context and vocabulary are "
+        "truncated to keep the Scratch project within runtime limits."
     )
 
 
