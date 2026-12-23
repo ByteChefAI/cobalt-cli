@@ -3555,9 +3555,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vocab", type=Path, default=Path("vocab.json"))
     parser.add_argument("--ui-project", type=Path, default=Path("Basalt-1 UI.sb3"))
     parser.add_argument("--output", type=Path, default=Path("tinygpt_scratch_demo.sb3"))
-    parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--max-tokens", type=int, default=1159)
     parser.add_argument("--dimensions", type=int, default=80)
-    parser.add_argument("--feedforward", type=int, default=320)
+    parser.add_argument("--feedforward", type=int, default=336)
     parser.add_argument("--context-length", type=int, default=128)
     parser.add_argument("--generation-length", type=int, default=64)
     args = parser.parse_args()
@@ -3604,8 +3604,9 @@ def main() -> None:
         f"{len(words)} vocabulary tokens, and {args.generation_length} generated tokens."
     )
     print(
-        "All 8 layers and 8 heads are retained. Context and vocabulary are "
-        "truncated to keep the Scratch project within runtime limits."
+        "All 8 layers, 8 heads, and the full 128-token context are retained. "
+        "Weights use per-tensor signed 12-bit quantization; width, feed-forward "
+        "size, and vocabulary are reduced to fit Scratch's 4.5 MB project limit."
     )
 
 
