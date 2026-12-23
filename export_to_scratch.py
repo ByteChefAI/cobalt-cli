@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Export a Scratch-runnable projection of TinyGPT's transformer checkpoint.
 
-The defaults preserve the checkpoint's width, feed-forward layer, depth, and
-heads while limiting context and vocabulary to fit Scratch's runtime and file
-limits. Command-line options can reduce the model further.
+The defaults retain all transformer layers and attention heads while reducing
+the model width, feed-forward layer, context, and vocabulary to fit Scratch's
+project JSON save limit and runtime constraints.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -17,6 +18,9 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+
+
+MAX_PROJECT_JSON_BYTES = 4_500_000
 
 
 @dataclass
@@ -194,6 +198,13 @@ class BlockBuilder:
             inputs={"INDEX": index},
             fields={"LIST": [name, self.lists[name]]},
         )
+
+    def broadcast(self, name: str, broadcast_id: str) -> None:
+        block_id = self.add("event_broadcast")
+        self.blocks[block_id]["inputs"]["BROADCAST_INPUT"] = [
+            1,
+            [11, name, broadcast_id],
+        ]
 
 
 def number(value: int | float) -> Literal:
@@ -945,6 +956,9 @@ def build_full_sprite(
     context_length: int,
     heads: int,
     layer_count: int,
+    cursor_broadcast_id: str,
+    thinking_broadcast_id: str,
+    response_broadcast_id: str,
 ) -> dict:
     variables_names = [
         "Prompt",
@@ -1387,7 +1401,11 @@ def build_full_sprite(
             dimensions,
         )
 
-    builder.add("event_whenflagclicked", top_level=True)
+    builder.add(
+        "event_whenbroadcastreceived",
+        fields={"BROADCAST_OPTION": ["Cursor", cursor_broadcast_id]},
+        top_level=True,
+    )
     for list_name in activation_names:
         builder.delete_all(list_name)
     builder.set_variable("Output", text(""))
@@ -1581,6 +1599,8 @@ def build_full_sprite(
         ),
         use_unknown_if_empty,
     )
+
+    builder.broadcast("Thinking", thinking_broadcast_id)
 
     def generate_token(body: BlockBuilder) -> None:
         body.delete_all("Hidden")
@@ -1847,9 +1867,10 @@ def build_full_sprite(
         )
 
     builder.repeat(number(generation_length), generate_token)
+    builder.broadcast("Response", response_broadcast_id)
     return {
         "isStage": False,
-        "name": "TinyGPT Scratch",
+        "name": "AI Output Cursor",
         "variables": scratch_variables,
         "lists": scratch_lists,
         "broadcasts": {},
@@ -1861,23 +1882,74 @@ def build_full_sprite(
                 "name": "costume1",
                 "bitmapResolution": 1,
                 "dataFormat": "svg",
-                "assetId": "0750d04634f9ffb876fe719da9b14ee6",
-                "md5ext": "0750d04634f9ffb876fe719da9b14ee6.svg",
-                "rotationCenterX": 24,
-                "rotationCenterY": 24,
+                "assetId": "8b55729b6b7832896b5c33251d3a1cc3",
+                "md5ext": "8b55729b6b7832896b5c33251d3a1cc3.svg",
+                "rotationCenterX": 96.65218478246558,
+                "rotationCenterY": 90.09949428873907,
             }
         ],
         "sounds": [],
         "volume": 100,
-        "layerOrder": 1,
+        "layerOrder": 3,
         "visible": True,
-        "x": 0,
-        "y": 0,
-        "size": 100,
+        "x": -150,
+        "y": 100,
+        "size": 92,
         "direction": 90,
         "draggable": False,
         "rotationStyle": "all around",
     }
+
+
+def load_ui_concept(path: Path) -> tuple[dict, dict[str, bytes]]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Scratch UI concept not found: {path}")
+    with zipfile.ZipFile(path) as archive:
+        bad_member = archive.testzip()
+        if bad_member is not None:
+            raise ValueError(f"Corrupt UI concept archive member: {bad_member}")
+        project = json.loads(archive.read("project.json"))
+        assets = {
+            name: archive.read(name)
+            for name in archive.namelist()
+            if name != "project.json"
+        }
+    if not isinstance(project, dict) or not isinstance(project.get("targets"), list):
+        raise ValueError("UI concept must contain a Scratch 3 project.")
+    return project, assets
+
+
+def _add_broadcast_receiver(
+    target: dict,
+    name: str,
+    broadcast_id: str,
+    action: str,
+) -> None:
+    builder = BlockBuilder(target["blocks"], {}, {})
+    builder.add(
+        "event_whenbroadcastreceived",
+        fields={"BROADCAST_OPTION": [name, broadcast_id]},
+        top_level=True,
+    )
+    builder.add(action)
+
+
+def _add_response_animation(target: dict, response_broadcast_id: str) -> None:
+    builder = BlockBuilder(target["blocks"], {}, {})
+    builder.add(
+        "event_whenbroadcastreceived",
+        fields={"BROADCAST_OPTION": ["Response", response_broadcast_id]},
+        top_level=True,
+    )
+    builder.add("looks_setsizeto", inputs={"SIZE": number(100)})
+
+    def pulse(body: BlockBuilder) -> None:
+        body.add("looks_changesizeby", inputs={"CHANGE": number(5)})
+        body.add("control_wait", inputs={"DURATION": number(0.08)})
+        body.add("looks_changesizeby", inputs={"CHANGE": number(-5)})
+        body.add("control_wait", inputs={"DURATION": number(0.08)})
+
+    builder.repeat(number(3), pulse)
 
 
 def build_project(
@@ -1939,11 +2011,48 @@ def build_full_project(
     context_length: int,
     heads: int,
     layer_count: int,
+    ui_concept: dict,
 ) -> dict:
     if generation_length < 1:
         raise ValueError("Generation length must be positive.")
     if len(words) < 3 or words[0] != "<UNK>":
         raise ValueError("A Scratch model needs <UNK> and at least two words.")
+    ui_targets = {target["name"]: target for target in ui_concept["targets"]}
+    required_targets = {
+        "Stage",
+        "Composer",
+        "Composer Cursor",
+        "AI Output Cursor",
+        "Thinking animation",
+    }
+    missing_targets = required_targets - ui_targets.keys()
+    if missing_targets:
+        raise ValueError(
+            "UI concept is missing required targets: "
+            + ", ".join(sorted(missing_targets))
+        )
+    stage = copy.deepcopy(ui_targets["Stage"])
+    cursor_id = next(
+        (
+            message_id
+            for message_id, message in stage.get("broadcasts", {}).items()
+            if message == "Cursor"
+        ),
+        None,
+    )
+    response_id = next(
+        (
+            message_id
+            for message_id, message in stage.get("broadcasts", {}).items()
+            if message == "Response"
+        ),
+        None,
+    )
+    if cursor_id is None or response_id is None:
+        raise ValueError("UI concept must define Cursor and Response broadcasts.")
+    thinking_id = uuid.uuid4().hex
+    stage.setdefault("broadcasts", {})[thinking_id] = "Thinking"
+
     sprite = build_full_sprite(
         words,
         weights,
@@ -1953,49 +2062,35 @@ def build_full_project(
         context_length,
         heads,
         layer_count,
+        cursor_id,
+        thinking_id,
+        response_id,
     )
-    backdrop = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360">'
-        '<rect width="480" height="360" fill="#ffffff"/></svg>'
-    )
-    backdrop_id = hashlib.md5(backdrop.encode("utf-8")).hexdigest()
-    stage = {
-        "isStage": True,
-        "name": "Stage",
-        "variables": {},
-        "lists": {},
-        "broadcasts": {},
-        "blocks": {},
-        "comments": {},
-        "currentCostume": 0,
-        "costumes": [
-            {
-                "name": "backdrop1",
-                "bitmapResolution": 1,
-                "dataFormat": "svg",
-                "assetId": backdrop_id,
-                "md5ext": f"{backdrop_id}.svg",
-                "rotationCenterX": 240,
-                "rotationCenterY": 180,
-            }
-        ],
-        "sounds": [],
-        "volume": 100,
-        "layerOrder": 0,
-        "tempo": 60,
-        "videoTransparency": 50,
-        "videoState": "on",
-        "textToSpeechLanguage": None,
-    }
+    _add_response_animation(sprite, response_id)
+    composer = copy.deepcopy(ui_targets["Composer"])
+    composer_cursor = copy.deepcopy(ui_targets["Composer Cursor"])
+    thinking = copy.deepcopy(ui_targets["Thinking animation"])
+    thinking["visible"] = False
+    _add_broadcast_receiver(thinking, "Thinking", thinking_id, "looks_show")
+    _add_broadcast_receiver(thinking, "Response", response_id, "looks_hide")
     return {
-        "targets": [stage, sprite],
+        "targets": [stage, composer, composer_cursor, sprite, thinking],
         "monitors": [],
         "extensions": [],
-        "meta": {"semver": "3.0.0", "vm": "0.2.0", "agent": "Scratch"},
+        "meta": {
+            "semver": "3.0.0",
+            "vm": ui_concept.get("meta", {}).get("vm", "0.2.0"),
+            "agent": "TinyGPT Scratch exporter",
+        },
     }
 
 
-def write_sb3(project: dict, output_path: Path) -> None:
+def write_sb3(
+    project: dict,
+    output_path: Path,
+    asset_files: dict[str, bytes] | None = None,
+) -> None:
+    asset_files = asset_files or {}
     for target in project["targets"]:
         for list_id, list_data in target["lists"].items():
             if not isinstance(list_data, list) or len(list_data) != 2:
@@ -2010,21 +2105,41 @@ def write_sb3(project: dict, output_path: Path) -> None:
     project_json = json.dumps(
         project, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
+    if len(project_json) > MAX_PROJECT_JSON_BYTES:
+        raise ValueError(
+            f"Uncompressed project.json is {len(project_json):,} bytes, above "
+            f"the safe {MAX_PROJECT_JSON_BYTES:,}-byte Scratch save limit. "
+            "Reduce --dimensions, --feedforward, or --max-tokens."
+        )
+    default_backdrop = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360">'
+        '<rect width="480" height="360" fill="#ffffff"/></svg>'
+    ).encode("utf-8")
+    default_sprite = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48">'
+        '<circle cx="24" cy="24" r="20" fill="#4c97ff"/></svg>'
+    ).encode("utf-8")
+    default_assets = {
+        f"{hashlib.md5(data).hexdigest()}.svg": data
+        for data in (default_backdrop, default_sprite)
+    }
+    project_assets: dict[str, bytes] = {}
+    for target in project["targets"]:
+        for asset in target.get("costumes", []) + target.get("sounds", []):
+            filename = asset["md5ext"]
+            data = asset_files.get(filename, default_assets.get(filename))
+            if data is None:
+                raise FileNotFoundError(
+                    f"Project asset {filename!r} was not included by the UI project."
+                )
+            if hashlib.md5(data).hexdigest() != asset["assetId"]:
+                raise ValueError(f"Project asset checksum mismatch: {filename}")
+            project_assets[filename] = data
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as sb3:
         sb3.writestr("project.json", project_json)
-        sb3.writestr(
-            project["targets"][0]["costumes"][0]["md5ext"],
-            '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360">'
-            '<rect width="480" height="360" fill="#ffffff"/></svg>',
-        )
-        sprite = project["targets"][1]
-        costume = sprite["costumes"][0]
-        sb3.writestr(
-            f'{costume["md5ext"]}',
-            '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48">'
-            '<circle cx="24" cy="24" r="20" fill="#4c97ff"/></svg>',
-        )
+        for filename, data in project_assets.items():
+            sb3.writestr(filename, data)
     with zipfile.ZipFile(output_path) as sb3:
         corrupt_member = sb3.testzip()
         if corrupt_member is not None:
@@ -2034,6 +2149,14 @@ def write_sb3(project: dict, output_path: Path) -> None:
         archived_project = json.loads(sb3.read("project.json"))
         if archived_project.get("meta", {}).get("semver") != "3.0.0":
             raise OSError("Generated project is not a Scratch 3 project.")
+        if sb3.getinfo("project.json").file_size > MAX_PROJECT_JSON_BYTES:
+            raise OSError("Generated project.json exceeds the Scratch save limit.")
+        missing_assets = set(project_assets) - set(sb3.namelist())
+        if missing_assets:
+            raise OSError(
+                "Generated SB3 is missing assets: "
+                + ", ".join(sorted(missing_assets))
+            )
 
 
 def parse_args() -> argparse.Namespace:
@@ -2045,10 +2168,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--checkpoint", type=Path, default=Path("tinygpt.pt"))
     parser.add_argument("--vocab", type=Path, default=Path("vocab.json"))
+    parser.add_argument("--ui-project", type=Path, default=Path("Basalt-1 UI.sb3"))
     parser.add_argument("--output", type=Path, default=Path("tinygpt_scratch_demo.sb3"))
     parser.add_argument("--max-tokens", type=int, default=512)
-    parser.add_argument("--dimensions", type=int, default=256)
-    parser.add_argument("--feedforward", type=int, default=1024)
+    parser.add_argument("--dimensions", type=int, default=48)
+    parser.add_argument("--feedforward", type=int, default=192)
     parser.add_argument("--context-length", type=int, default=16)
     parser.add_argument("--generation-length", type=int, default=64)
     args = parser.parse_args()
@@ -2067,6 +2191,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    ui_concept, ui_assets = load_ui_concept(args.ui_project)
     words, weights, heads, layers = project_checkpoint_weights(
         args.checkpoint,
         args.vocab,
@@ -2084,8 +2209,9 @@ def main() -> None:
         args.context_length,
         heads,
         layers,
+        ui_concept,
     )
-    write_sb3(project, args.output)
+    write_sb3(project, args.output, ui_assets)
     print(
         f"Created {args.output} with {layers} layers, {heads} heads, "
         f"{args.dimensions} channels, {args.feedforward} FFN units, "
