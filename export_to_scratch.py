@@ -133,11 +133,31 @@ class BlockBuilder:
         )
 
     def conditional(
-        self, condition: object, body: Callable[["BlockBuilder"], None]
+        self,
+        condition: object,
+        body: Callable[["BlockBuilder"], None],
+        else_body: Callable[["BlockBuilder"], None] | None = None,
     ) -> None:
-        block_id = self.add(
-            "control_if", inputs={"CONDITION": condition}
+        opcode = "control_if_else" if else_body else "control_if"
+        block_id = self.add(opcode, inputs={"CONDITION": condition})
+        nested = BlockBuilder(
+            self.blocks, self.variables, self.lists, parent=block_id
         )
+        body(nested)
+        self.blocks[block_id]["inputs"]["SUBSTACK"] = self._input(
+            Substack(nested.first), block_id
+        )
+        if else_body:
+            alternate = BlockBuilder(
+                self.blocks, self.variables, self.lists, parent=block_id
+            )
+            else_body(alternate)
+            self.blocks[block_id]["inputs"]["SUBSTACK2"] = self._input(
+                Substack(alternate.first), block_id
+            )
+
+    def forever(self, body: Callable[["BlockBuilder"], None]) -> None:
+        block_id = self.add("control_forever")
         nested = BlockBuilder(
             self.blocks, self.variables, self.lists, parent=block_id
         )
@@ -203,6 +223,13 @@ class BlockBuilder:
 
     def broadcast(self, name: str, broadcast_id: str) -> None:
         block_id = self.add("event_broadcast")
+        self.blocks[block_id]["inputs"]["BROADCAST_INPUT"] = [
+            1,
+            [11, name, broadcast_id],
+        ]
+
+    def broadcast_and_wait(self, name: str, broadcast_id: str) -> None:
+        block_id = self.add("event_broadcastandwait")
         self.blocks[block_id]["inputs"]["BROADCAST_INPUT"] = [
             1,
             [11, name, broadcast_id],
@@ -958,11 +985,13 @@ def build_full_sprite(
     context_length: int,
     heads: int,
     layer_count: int,
-    cursor_broadcast_id: str,
     thinking_broadcast_id: str,
     response_broadcast_id: str,
     clear_text_broadcast_id: str,
     draw_word_broadcast_id: str,
+    submit_prompt_broadcast_id: str,
+    first_token_broadcast_id: str,
+    shared_input_variables: dict[str, str],
     shared_variables: dict[str, str],
     shared_lists: dict[str, str],
 ) -> dict:
@@ -993,6 +1022,7 @@ def build_full_sprite(
         "Next token",
         "Random threshold",
         "Cumulative weight",
+        "Has Generated Token",
     ]
     activation_names = [
         "History",
@@ -1010,6 +1040,7 @@ def build_full_sprite(
     ]
     variables = {name: uuid.uuid4().hex for name in variables_names}
     variables.update(shared_variables)
+    variables.update(shared_input_variables)
     lists = {name: uuid.uuid4().hex for name in activation_names}
     lists["Vocabulary"] = uuid.uuid4().hex
     lists.update(shared_lists)
@@ -1411,18 +1442,17 @@ def build_full_sprite(
 
     builder.add(
         "event_whenbroadcastreceived",
-        fields={"BROADCAST_OPTION": ["Cursor", cursor_broadcast_id]},
+        fields={
+            "BROADCAST_OPTION": ["Submit Prompt", submit_prompt_broadcast_id]
+        },
         top_level=True,
     )
     builder.broadcast("Clear Text", clear_text_broadcast_id)
     for list_name in activation_names:
         builder.delete_all(list_name)
     builder.set_variable("Output", text(""))
-    builder.add(
-        "sensing_askandwait",
-        inputs={"QUESTION": text("Enter a story prompt (up to 16 words):")},
-    )
-    builder.set_variable("Prompt", Expression("sensing_answer"))
+    builder.set_variable("Prompt", v("Composer Text"))
+    builder.set_variable("Has Generated Token", number(0))
     builder.set_variable("Current word", text(""))
     builder.set_variable("Position", number(1))
 
@@ -1611,6 +1641,7 @@ def build_full_sprite(
         use_unknown_if_empty,
     )
 
+    builder.set_variable("Is Generating", number(1))
     builder.broadcast("Thinking", thinking_broadcast_id)
 
     def generate_token(body: BlockBuilder) -> None:
@@ -1844,6 +1875,20 @@ def build_full_sprite(
             ),
             use_best_if_needed,
         )
+        def announce_first_token(inner: BlockBuilder) -> None:
+            inner.broadcast("First Token", first_token_broadcast_id)
+            inner.set_variable("Has Generated Token", number(1))
+
+        body.conditional(
+            Expression(
+                "operator_equals",
+                inputs={
+                    "OPERAND1": v("Has Generated Token"),
+                    "OPERAND2": number(0),
+                },
+            ),
+            announce_first_token,
+        )
         body.add_to_list("History", v("Next token"))
         body.set_variable("Text Token Index", v("Next token"))
         body.broadcast("Draw Word", draw_word_broadcast_id)
@@ -1884,12 +1929,13 @@ def build_full_sprite(
     reset.add("event_whenflagclicked", top_level=True)
     reset.set_variable("Output", text(""))
     reset.set_variable("Text Token Index", number(0))
+    reset.set_variable("Is Generating", number(0))
     reset.broadcast("Clear Text", clear_text_broadcast_id)
     reset.add("looks_setsizeto", inputs={"SIZE": number(92)})
 
     return {
         "isStage": False,
-        "name": "AI Output Cursor",
+        "name": "TinyGPT Model",
         "variables": scratch_variables,
         "lists": scratch_lists,
         "broadcasts": {},
@@ -1959,22 +2005,958 @@ def _add_flag_receiver(target: dict, action: str) -> None:
     builder.add(action)
 
 
-def _add_response_animation(target: dict, response_broadcast_id: str) -> None:
-    builder = BlockBuilder(target["blocks"], {}, {})
-    builder.add(
+def _asset_costume(name: str, data: bytes, data_format: str, width: float, height: float) -> dict:
+    asset_id = hashlib.md5(data).hexdigest()
+    return {
+        "name": name,
+        "bitmapResolution": 1,
+        "dataFormat": data_format,
+        "assetId": asset_id,
+        "md5ext": f"{asset_id}.{data_format}",
+        "rotationCenterX": width / 2,
+        "rotationCenterY": height / 2,
+    }
+
+
+def _svg_target(
+    name: str,
+    svg: bytes,
+    width: float,
+    height: float,
+    x: float,
+    y: float,
+    layer: int,
+    costume_name: str = "costume1",
+) -> tuple[dict, dict[str, bytes]]:
+    costume = _asset_costume(costume_name, svg, "svg", width, height)
+    return (
+        {
+            "isStage": False,
+            "name": name,
+            "variables": {},
+            "lists": {},
+            "broadcasts": {},
+            "blocks": {},
+            "comments": {},
+            "currentCostume": 0,
+            "costumes": [costume],
+            "sounds": [],
+            "volume": 100,
+            "layerOrder": layer,
+            "visible": True,
+            "x": x,
+            "y": y,
+            "size": 100,
+            "direction": 90,
+            "draggable": False,
+            "rotationStyle": "all around",
+        },
+        {costume["md5ext"]: svg},
+    )
+
+
+def _build_composer(
+    broadcast_ids: dict[str, str],
+    input_variables: dict[str, str],
+    input_lists: dict[str, str],
+) -> tuple[dict, dict, dict, dict[str, bytes]]:
+    composer_blocks: dict[str, dict] = {}
+    composer: dict = {}
+    variables = input_variables
+    lists = input_lists
+
+    def v(name: str) -> Expression:
+        return variable(name, variables)
+
+    def compare(opcode: str, left: object, right: object) -> Expression:
+        return Expression(opcode, inputs={"OPERAND1": left, "OPERAND2": right})
+
+    svg_assets: dict[str, bytes] = {}
+    composer_costumes = []
+    for line_count in range(1, 6):
+        height = 48 + (line_count - 1) * 16
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="360" height="{height}" '
+            f'viewBox="0 0 360 {height}">'
+            f'<rect x="1" y="1" width="358" height="{height - 2}" rx="18" '
+            'fill="#24262d" stroke="#414550" stroke-width="2"/>'
+            f'<circle cx="330" cy="{height / 2}" r="14" fill="#00afff"/>'
+            f'<path d="M324 {height / 2}h12m-5-5 5 5-5 5" fill="none" '
+            'stroke="#ffffff" stroke-width="2" stroke-linecap="round" '
+            'stroke-linejoin="round"/>'
+            "</svg>"
+        ).encode("utf-8")
+        costume = _asset_costume(f"Input {line_count} line", svg, "svg", 360, height)
+        composer_costumes.append(costume)
+        svg_assets[costume["md5ext"]] = svg
+
+    composer.update(
+        {
+            "isStage": False,
+            "name": "Composer",
+            "variables": {},
+            "lists": {},
+            "broadcasts": {},
+            "blocks": composer_blocks,
+            "comments": {},
+            "currentCostume": 0,
+            "costumes": composer_costumes,
+            "sounds": [],
+            "volume": 100,
+            "layerOrder": 4,
+            "visible": True,
+            "x": 0,
+            "y": 0,
+            "size": 100,
+            "direction": 90,
+            "draggable": False,
+            "rotationStyle": "all around",
+        }
+    )
+
+    flag = BlockBuilder(composer_blocks, variables, lists)
+    flag.add("event_whenflagclicked", top_level=True)
+    for name, value in (
+        ("Composer Text", text("")),
+        ("Composer Input Active", number(0)),
+        ("Composer Cursor X", number(-156)),
+        ("Composer Cursor Y", number(0)),
+        ("Composer Base Y", number(0)),
+        ("Composer Line Count", number(1)),
+        ("Composer Character", text("")),
+        ("Composer Glyph Index", number(1)),
+        ("Composer Scan Position", number(1)),
+        ("Composer Rebuilt Text", text("")),
+        ("Composer Move Delta", number(0)),
+    ):
+        flag.set_variable(name, value)
+    flag.add("motion_gotoxy", inputs={"X": number(0), "Y": number(0)})
+    flag.add(
+        "looks_switchcostumeto", inputs={"COSTUME": text("Input 1 line")}
+    )
+    flag.add("looks_show")
+
+    click = BlockBuilder(composer_blocks, variables, lists)
+    click.add("event_whenthisspriteclicked", top_level=True)
+
+    def click_to_submit(body: BlockBuilder) -> None:
+        def submit_if_nonempty(inner: BlockBuilder) -> None:
+            def submit(submit_body: BlockBuilder) -> None:
+                submit_body.set_variable("Composer Input Active", number(0))
+                submit_body.broadcast(
+                    "Submit Prompt", broadcast_ids["Submit Prompt"]
+                )
+
+            inner.conditional(
+                Expression(
+                    "operator_not",
+                    inputs={
+                        "OPERAND": Expression(
+                            "operator_equals",
+                            inputs={
+                                "OPERAND1": v("Composer Text"),
+                                "OPERAND2": text(""),
+                            },
+                        )
+                    },
+                ),
+                submit,
+            )
+
+        body.conditional(
+            compare(
+                "operator_equals",
+                v("Composer Input Active"),
+                number(1),
+            ),
+            submit_if_nonempty,
+            else_body=lambda idle: idle.broadcast(
+                "Focus Composer", broadcast_ids["Focus Composer"]
+            ),
+        )
+
+    click_to_submit(click)
+
+    focus = BlockBuilder(composer_blocks, variables, lists)
+    focus.add(
         "event_whenbroadcastreceived",
-        fields={"BROADCAST_OPTION": ["Response", response_broadcast_id]},
+        fields={
+            "BROADCAST_OPTION": [
+                "Focus Composer",
+                broadcast_ids["Focus Composer"],
+            ]
+        },
         top_level=True,
     )
-    builder.add("looks_setsizeto", inputs={"SIZE": number(100)})
 
-    def pulse(body: BlockBuilder) -> None:
-        body.add("looks_changesizeby", inputs={"CHANGE": number(5)})
-        body.add("control_wait", inputs={"DURATION": number(0.08)})
-        body.add("looks_changesizeby", inputs={"CHANGE": number(-5)})
-        body.add("control_wait", inputs={"DURATION": number(0.08)})
+    def focus_if_idle(body: BlockBuilder) -> None:
+        def begin_focus(inner: BlockBuilder) -> None:
+            inner.set_variable("Composer Input Active", number(1))
+            inner.set_variable("Composer Text", text(""))
+            inner.set_variable("Composer Line Count", number(1))
+            inner.set_variable("Composer Cursor X", number(-156))
+            inner.set_variable("Composer Cursor Y", v("Composer Base Y"))
+            inner.add(
+                "looks_switchcostumeto",
+                inputs={"COSTUME": text("Input 1 line")},
+            )
+            inner.broadcast_and_wait(
+                "Clear Composer Text", broadcast_ids["Clear Composer Text"]
+            )
+            inner.broadcast(
+                "Move Composer Cursor", broadcast_ids["Move Composer Cursor"]
+            )
 
-    builder.repeat(number(3), pulse)
+        body.conditional(
+            compare(
+                "operator_equals",
+                v("Composer Input Active"),
+                number(0),
+            ),
+            begin_focus,
+        )
+
+    focus.conditional(
+        compare("operator_equals", v("Is Generating"), number(0)),
+        focus_if_idle,
+    )
+
+    def add_key_handler(key_name: str, character: str) -> None:
+        handler = BlockBuilder(composer_blocks, variables, lists)
+        block_id = handler.add(
+            "event_whenkeypressed",
+            fields={"KEY_OPTION": [key_name, None]},
+            top_level=True,
+        )
+        composer_blocks[block_id]["y"] = 100 + len(composer_blocks) * 8
+
+        def append_character(body: BlockBuilder) -> None:
+            def append_if_room(inner: BlockBuilder) -> None:
+                inner.set_variable("Composer Character", text(character))
+                inner.set_variable(
+                    "Composer Glyph Index",
+                    Expression(
+                        "data_itemnumoflist",
+                        inputs={"ITEM": v("Composer Character")},
+                        fields={
+                            "LIST": ["Composer Glyphs", lists["Composer Glyphs"]]
+                        },
+                    ),
+                )
+                inner.set_variable(
+                    "Composer Text",
+                    Expression(
+                        "operator_join",
+                        inputs={
+                            "STRING1": v("Composer Text"),
+                            "STRING2": v("Composer Character"),
+                        },
+                    ),
+                )
+                inner.broadcast_and_wait(
+                    "Append Composer Glyph",
+                    broadcast_ids["Append Composer Glyph"],
+                )
+
+            body.conditional(
+                compare(
+                    "operator_lt",
+                    Expression(
+                        "operator_length",
+                        inputs={"STRING": v("Composer Text")},
+                    ),
+                    number(160),
+                ),
+                append_if_room,
+            )
+
+        handler.conditional(
+            compare("operator_equals", v("Composer Input Active"), number(1)),
+            append_character,
+        )
+
+    for letter in "abcdefghijklmnopqrstuvwxyz":
+        add_key_handler(letter, letter)
+    for digit in "0123456789":
+        add_key_handler(digit, digit)
+    add_key_handler("space", " ")
+    for punctuation in (".", ",", "?", "!", "'", "-", ":", ";"):
+        add_key_handler(punctuation, punctuation)
+
+    backspace = BlockBuilder(composer_blocks, variables, lists)
+    backspace.add(
+        "event_whenkeypressed",
+        fields={"KEY_OPTION": ["backspace", None]},
+        top_level=True,
+    )
+
+    def remove_character(body: BlockBuilder) -> None:
+        def rebuild_if_nonempty(inner: BlockBuilder) -> None:
+            inner.set_variable("Composer Rebuilt Text", text(""))
+            inner.set_variable("Composer Scan Position", number(1))
+
+            def copy_all_but_last(copy_body: BlockBuilder) -> None:
+                copy_body.set_variable(
+                    "Composer Character",
+                    Expression(
+                        "operator_letter_of",
+                        inputs={
+                            "LETTER": v("Composer Scan Position"),
+                            "STRING": v("Composer Text"),
+                        },
+                    ),
+                )
+                copy_body.set_variable(
+                    "Composer Rebuilt Text",
+                    Expression(
+                        "operator_join",
+                        inputs={
+                            "STRING1": v("Composer Rebuilt Text"),
+                            "STRING2": v("Composer Character"),
+                        },
+                    ),
+                )
+                copy_body.change_variable("Composer Scan Position", number(1))
+
+            inner.repeat(
+                Expression(
+                    "operator_subtract",
+                    inputs={
+                        "NUM1": Expression(
+                            "operator_length",
+                            inputs={"STRING": v("Composer Text")},
+                        ),
+                        "NUM2": number(1),
+                    },
+                ),
+                copy_all_but_last,
+            )
+            inner.set_variable("Composer Text", v("Composer Rebuilt Text"))
+            inner.broadcast_and_wait(
+                "Clear Composer Text", broadcast_ids["Clear Composer Text"]
+            )
+            inner.set_variable("Composer Scan Position", number(1))
+
+            def redraw_character(redraw: BlockBuilder) -> None:
+                redraw.set_variable(
+                    "Composer Character",
+                    Expression(
+                        "operator_letter_of",
+                        inputs={
+                            "LETTER": v("Composer Scan Position"),
+                            "STRING": v("Composer Text"),
+                        },
+                    ),
+                )
+                redraw.set_variable(
+                    "Composer Glyph Index",
+                    Expression(
+                        "data_itemnumoflist",
+                        inputs={"ITEM": v("Composer Character")},
+                        fields={
+                            "LIST": ["Composer Glyphs", lists["Composer Glyphs"]]
+                        },
+                    ),
+                )
+                redraw.broadcast_and_wait(
+                    "Append Composer Glyph",
+                    broadcast_ids["Append Composer Glyph"],
+                )
+                redraw.change_variable("Composer Scan Position", number(1))
+
+            inner.repeat(
+                Expression(
+                    "operator_length",
+                    inputs={"STRING": v("Composer Text")},
+                ),
+                redraw_character,
+            )
+
+        body.conditional(
+            compare(
+                "operator_gt",
+                Expression(
+                    "operator_length",
+                    inputs={"STRING": v("Composer Text")},
+                ),
+                number(0),
+            ),
+            rebuild_if_nonempty,
+        )
+
+    backspace.conditional(
+        compare("operator_equals", v("Composer Input Active"), number(1)),
+        remove_character,
+    )
+
+    enter = BlockBuilder(composer_blocks, variables, lists)
+    enter.add(
+        "event_whenkeypressed",
+        fields={"KEY_OPTION": ["enter", None]},
+        top_level=True,
+    )
+
+    def submit_if_nonempty(body: BlockBuilder) -> None:
+        def submit(inner: BlockBuilder) -> None:
+            inner.set_variable("Composer Input Active", number(0))
+            inner.broadcast("Submit Prompt", broadcast_ids["Submit Prompt"])
+
+        body.conditional(
+            Expression(
+                "operator_not",
+                inputs={
+                    "OPERAND": Expression(
+                        "operator_equals",
+                        inputs={
+                            "OPERAND1": v("Composer Text"),
+                            "OPERAND2": text(""),
+                        },
+                    )
+                },
+            ),
+            submit,
+        )
+
+    enter.conditional(
+        compare("operator_equals", v("Composer Input Active"), number(1)),
+        submit_if_nonempty,
+    )
+
+    layout = BlockBuilder(composer_blocks, variables, lists)
+    layout.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Composer Layout Changed",
+                broadcast_ids["Composer Layout Changed"],
+            ]
+        },
+        top_level=True,
+    )
+    for line_count in range(1, 6):
+        layout.conditional(
+            compare(
+                "operator_equals",
+                v("Composer Line Count"),
+                number(line_count),
+            ),
+            lambda body, n=line_count: body.add(
+                "looks_switchcostumeto",
+                inputs={"COSTUME": text(f"Input {n} line")},
+            ),
+        )
+
+    animate = BlockBuilder(composer_blocks, variables, lists)
+    animate.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Submit Prompt",
+                broadcast_ids["Submit Prompt"],
+            ]
+        },
+        top_level=True,
+    )
+
+    def descend(body: BlockBuilder) -> None:
+        body.change_variable("Composer Base Y", number(-15))
+        body.change_variable("Composer Cursor Y", number(-15))
+        body.change_variable("Composer Move Delta", number(-15))
+        body.add("motion_changeyby", inputs={"DY": number(-15)})
+        body.broadcast("Move Composer Glyphs", broadcast_ids["Move Composer Glyphs"])
+        body.broadcast("Move Composer Cursor", broadcast_ids["Move Composer Cursor"])
+        body.add("control_wait", inputs={"DURATION": number(0.03)})
+
+    animate.repeat(
+        number(8),
+        lambda body: body.conditional(
+            compare(
+                "operator_gt",
+                v("Composer Base Y"),
+                number(-120),
+            ),
+            descend,
+        ),
+    )
+
+    target = {
+        **composer,
+        "blocks": composer_blocks,
+    }
+    engine = _build_composer_text_engine(
+        broadcast_ids, input_variables, input_lists
+    )
+    cursor = _build_composer_cursor(broadcast_ids, input_variables)
+    svg_assets.update(engine[1])
+    svg_assets.update(cursor[1])
+    return target, engine[0], cursor[0], svg_assets
+
+
+def _build_composer_text_engine(
+    broadcast_ids: dict[str, str],
+    variables: dict[str, str],
+    lists: dict[str, str],
+) -> tuple[dict, dict[str, bytes]]:
+    local_names = ["Glyph Index", "Glyph X", "Glyph Y", "Is Clone"]
+    local_variables = {name: uuid.uuid4().hex for name in local_names}
+    block_variables = {**variables, **local_variables}
+    blocks: dict[str, dict] = {}
+
+    def v(name: str) -> Expression:
+        return variable(name, block_variables)
+
+    def compare(opcode: str, left: object, right: object) -> Expression:
+        return Expression(opcode, inputs={"OPERAND1": left, "OPERAND2": right})
+
+    glyphs = [chr(code) for code in range(32, 127)]
+    assets: dict[str, bytes] = {}
+    costumes = []
+    for code, character in enumerate(glyphs, start=1):
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="16" '
+            'viewBox="0 0 8 16">'
+            f'<text x="0" y="13" fill="#f4f6fa" font-family="monospace" '
+            f'font-size="13">{html.escape(character)}</text></svg>'
+        ).encode("utf-8")
+        costume = _asset_costume(f"glyph {code}", svg, "svg", 8, 16)
+        costumes.append(costume)
+        assets[costume["md5ext"]] = svg
+
+    flag = BlockBuilder(blocks, block_variables, lists)
+    flag.add("event_whenflagclicked", top_level=True)
+    flag.set_variable("Is Clone", number(0))
+    flag.add("looks_hide")
+
+    clone = BlockBuilder(blocks, block_variables, lists)
+    clone.add("control_start_as_clone", top_level=True)
+    clone.set_variable("Is Clone", number(1))
+    clone.add("looks_switchcostumeto", inputs={"COSTUME": v("Glyph Index")})
+    clone.add(
+        "motion_gotoxy", inputs={"X": v("Glyph X"), "Y": v("Glyph Y")}
+    )
+    clone.add("looks_show")
+
+    append = BlockBuilder(blocks, block_variables, lists)
+    append.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Append Composer Glyph",
+                broadcast_ids["Append Composer Glyph"],
+            ]
+        },
+        top_level=True,
+    )
+
+    def append_one(body: BlockBuilder) -> None:
+        def wrap_line(wrap: BlockBuilder) -> None:
+            wrap.set_variable("Composer Move Delta", number(8))
+            wrap.broadcast_and_wait(
+                "Shift Composer Glyphs",
+                broadcast_ids["Shift Composer Glyphs"],
+            )
+            wrap.set_variable("Composer Cursor X", number(-156))
+            wrap.change_variable("Composer Cursor Y", number(-8))
+            wrap.change_variable("Composer Line Count", number(1))
+            wrap.broadcast_and_wait(
+                "Composer Layout Changed",
+                broadcast_ids["Composer Layout Changed"],
+            )
+
+        body.conditional(
+            compare(
+                "operator_gt",
+                Expression(
+                    "operator_add",
+                    inputs={
+                        "NUM1": v("Composer Cursor X"),
+                        "NUM2": number(8),
+                    },
+                ),
+                number(152),
+            ),
+            wrap_line,
+        )
+        body.set_variable("Glyph Index", v("Composer Glyph Index"))
+        body.set_variable("Glyph X", v("Composer Cursor X"))
+        body.set_variable("Glyph Y", v("Composer Cursor Y"))
+        body.add(
+            "control_create_clone_of",
+            inputs={
+                "CLONE_OPTION": Expression(
+                    "control_create_clone_of_menu",
+                    fields={"CLONE_OPTION": ["_myself_", None]},
+                    shadow=True,
+                )
+            },
+        )
+        body.change_variable("Composer Cursor X", number(8))
+        body.broadcast_and_wait(
+            "Move Composer Cursor", broadcast_ids["Move Composer Cursor"]
+        )
+
+    append.conditional(
+        compare("operator_equals", v("Is Clone"), number(0)),
+        append_one,
+    )
+
+    clear = BlockBuilder(blocks, block_variables, lists)
+    clear.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Clear Composer Text",
+                broadcast_ids["Clear Composer Text"],
+            ]
+        },
+        top_level=True,
+    )
+
+    def clear_target(body: BlockBuilder) -> None:
+        def remove(clone_body: BlockBuilder) -> None:
+            clone_body.add("control_delete_this_clone")
+
+        def reset(original: BlockBuilder) -> None:
+            original.set_variable("Composer Cursor X", number(-156))
+            original.set_variable("Composer Cursor Y", v("Composer Base Y"))
+            original.set_variable("Composer Line Count", number(1))
+            original.add("looks_hide")
+            original.broadcast_and_wait(
+                "Composer Layout Changed",
+                broadcast_ids["Composer Layout Changed"],
+            )
+
+        body.conditional(
+            compare("operator_gt", v("Is Clone"), number(0)), remove
+        )
+        body.conditional(
+            compare("operator_equals", v("Is Clone"), number(0)), reset
+        )
+
+    clear_target(clear)
+
+    def receiver(broadcast_name: str) -> BlockBuilder:
+        builder = BlockBuilder(blocks, block_variables, lists)
+        builder.add(
+            "event_whenbroadcastreceived",
+            fields={
+                "BROADCAST_OPTION": [broadcast_name, broadcast_ids[broadcast_name]]
+            },
+            top_level=True,
+        )
+        return builder
+
+    shift = receiver("Shift Composer Glyphs")
+    shift.conditional(
+        compare("operator_gt", v("Is Clone"), number(0)),
+        lambda body: (
+            body.change_variable("Glyph Y", v("Composer Move Delta")),
+            body.add(
+                "motion_gotoxy",
+                inputs={"X": v("Glyph X"), "Y": v("Glyph Y")},
+            ),
+        ),
+    )
+
+    move = receiver("Move Composer Glyphs")
+    move.conditional(
+        compare("operator_gt", v("Is Clone"), number(0)),
+        lambda body: (
+            body.change_variable("Glyph Y", v("Composer Move Delta")),
+            body.add(
+                "motion_gotoxy",
+                inputs={"X": v("Glyph X"), "Y": v("Glyph Y")},
+            ),
+        ),
+    )
+
+    return (
+        {
+            "isStage": False,
+            "name": "Composer Text Engine",
+            "variables": {
+                local_variables[name]: [name, 0] for name in local_names
+            },
+            "lists": {},
+            "broadcasts": {},
+            "blocks": blocks,
+            "comments": {},
+            "currentCostume": 0,
+            "costumes": costumes,
+            "sounds": [],
+            "volume": 100,
+            "layerOrder": 5,
+            "visible": False,
+            "x": -156,
+            "y": 0,
+            "size": 100,
+            "direction": 90,
+            "draggable": False,
+            "rotationStyle": "all around",
+        },
+        assets,
+    )
+
+
+def _build_composer_cursor(
+    broadcast_ids: dict[str, str],
+    variables: dict[str, str],
+) -> tuple[dict, dict[str, bytes]]:
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="16" '
+        'viewBox="0 0 2 16"><rect width="2" height="16" '
+        'fill="#f4f6fa"/></svg>'
+    ).encode("utf-8")
+    target, assets = _svg_target(
+        "Composer Cursor", svg, 2, 16, -156, 0, 6, "cursor"
+    )
+    blocks: dict[str, dict] = {}
+
+    blink = BlockBuilder(blocks, variables, {})
+    blink.add("event_whenflagclicked", top_level=True)
+    blink.add("looks_hide")
+
+    def blink_once(body: BlockBuilder) -> None:
+        def active(active_body: BlockBuilder) -> None:
+            active_body.add("looks_show")
+            active_body.add("control_wait", inputs={"DURATION": number(0.35)})
+            active_body.add("looks_hide")
+            active_body.add("control_wait", inputs={"DURATION": number(0.35)})
+
+        def idle(idle_body: BlockBuilder) -> None:
+            idle_body.add("looks_hide")
+            idle_body.add("control_wait", inputs={"DURATION": number(0.1)})
+
+        body.conditional(
+            Expression(
+                "operator_equals",
+                inputs={
+                    "OPERAND1": variable("Composer Input Active", variables),
+                    "OPERAND2": number(1),
+                },
+            ),
+            active,
+            else_body=idle,
+        )
+
+    blink.forever(blink_once)
+    for name in ("Move Composer Cursor",):
+        move = BlockBuilder(blocks, variables, {})
+        move.add(
+            "event_whenbroadcastreceived",
+            fields={
+                "BROADCAST_OPTION": [name, broadcast_ids[name]]
+            },
+            top_level=True,
+        )
+        move.add(
+            "motion_gotoxy",
+            inputs={
+                "X": variable("Composer Cursor X", variables),
+                "Y": variable("Composer Cursor Y", variables),
+            },
+        )
+        move.add("looks_show")
+    hide = BlockBuilder(blocks, variables, {})
+    hide.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Submit Prompt",
+                broadcast_ids["Submit Prompt"],
+            ]
+        },
+        top_level=True,
+    )
+    hide.add("looks_hide")
+    target["blocks"] = blocks
+    target["visible"] = False
+    return target, assets
+
+
+def _build_branding(
+    logo_png: bytes,
+    broadcast_ids: dict[str, str],
+) -> tuple[list[dict], dict[str, bytes]]:
+    if not logo_png.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("The Basalt logo must be a PNG image.")
+    logo_costume = _asset_costume("Basalt Labs mark", logo_png, "png", 768, 768)
+    logo = {
+        "isStage": False,
+        "name": "Basalt Labs Logo",
+        "variables": {},
+        "lists": {},
+        "broadcasts": {},
+        "blocks": {},
+        "comments": {},
+        "currentCostume": 0,
+        "costumes": [logo_costume],
+        "sounds": [],
+        "volume": 100,
+        "layerOrder": 12,
+        "visible": True,
+        "x": -205,
+        "y": 151,
+        "size": 7,
+        "direction": 90,
+        "draggable": False,
+        "rotationStyle": "all around",
+    }
+    footer_logo = copy.deepcopy(logo)
+    footer_logo.update(
+        {
+            "name": "Basalt Labs Footer Mark",
+            "x": 218,
+            "y": -160,
+            "size": 3.5,
+            "layerOrder": 12,
+        }
+    )
+    brand_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="275" height="64" '
+        'viewBox="0 0 275 64">'
+        '<text x="0" y="13" fill="#9da3af" font-family="Arial,sans-serif" '
+        'font-size="10" font-weight="700" letter-spacing="2">BASALT LABS</text>'
+        '<text x="0" y="37" fill="#f4f6fa" font-family="Arial,sans-serif" '
+        'font-size="22" font-weight="700">Basalt 1 Story</text>'
+        '<text x="0" y="55" fill="#9da3af" font-family="Arial,sans-serif" '
+        'font-size="11">A TinyGPT-powered story maker</text></svg>'
+    ).encode("utf-8")
+    brand, brand_assets = _svg_target(
+        "Basalt 1 Story Branding", brand_svg, 275, 64, -30, 146, 12
+    )
+    hint_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="48" '
+        'viewBox="0 0 360 48">'
+        '<text x="180" y="19" text-anchor="middle" fill="#f4f6fa" '
+        'font-family="Arial,sans-serif" font-size="18" font-weight="600">'
+        'What story shall we make?</text>'
+        '<text x="180" y="39" text-anchor="middle" fill="#aeb3bd" '
+        'font-family="Arial,sans-serif" font-size="11">'
+        'Type below, then press Enter or tap the arrow</text></svg>'
+    ).encode("utf-8")
+    hint, hint_assets = _svg_target(
+        "Prompt Hint", hint_svg, 360, 48, 0, 47, 12
+    )
+    hint_flag = BlockBuilder(hint["blocks"], {}, {})
+    hint_flag.add("event_whenflagclicked", top_level=True)
+    hint_flag.add("looks_show")
+    _add_broadcast_receiver(
+        hint, "Submit Prompt", broadcast_ids["Submit Prompt"], "looks_hide"
+    )
+    assets = {
+        logo_costume["md5ext"]: logo_png,
+        **brand_assets,
+        **hint_assets,
+    }
+    return [logo, brand, hint, footer_logo], assets
+
+
+def _add_response_animation(
+    target: dict,
+    broadcast_ids: dict[str, str],
+    variables: dict[str, str],
+) -> None:
+    target["blocks"] = {}
+    flag = BlockBuilder(target["blocks"], variables, {})
+    flag.add("event_whenflagclicked", top_level=True)
+    flag.add("looks_hide")
+    flag.add("looks_setsizeto", inputs={"SIZE": number(96)})
+    flag.add(
+        "motion_gotoxy",
+        inputs={
+            "X": variable("Text Cursor X", variables),
+            "Y": variable("Text Cursor Y", variables),
+        },
+    )
+
+    move = BlockBuilder(target["blocks"], variables, {})
+    move.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Move Text Cursor",
+                broadcast_ids["Move Text Cursor"],
+            ]
+        },
+        top_level=True,
+    )
+    move.add(
+        "motion_gotoxy",
+        inputs={
+            "X": variable("Text Cursor X", variables),
+            "Y": variable("Text Cursor Y", variables),
+        },
+    )
+
+    first = BlockBuilder(target["blocks"], variables, {})
+    first.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "First Token",
+                broadcast_ids["First Token"],
+            ]
+        },
+        top_level=True,
+    )
+    first.add("looks_setsizeto", inputs={"SIZE": number(96)})
+    first.add("looks_show")
+
+    clear = BlockBuilder(target["blocks"], variables, {})
+    clear.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Clear Text",
+                broadcast_ids["Clear Text"],
+            ]
+        },
+        top_level=True,
+    )
+    clear.add("looks_hide")
+    clear.add("looks_setsizeto", inputs={"SIZE": number(96)})
+
+    response = BlockBuilder(target["blocks"], variables, {})
+    response.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Response",
+                broadcast_ids["Response"],
+            ]
+        },
+        top_level=True,
+    )
+    response.set_variable("Is Generating", number(0))
+    response.add("looks_setsizeto", inputs={"SIZE": number(96)})
+
+    pulse = BlockBuilder(target["blocks"], variables, {})
+    pulse.add("event_whenflagclicked", top_level=True)
+
+    def pulse_once(body: BlockBuilder) -> None:
+        def while_generating(inner: BlockBuilder) -> None:
+            inner.add("looks_changesizeby", inputs={"CHANGE": number(8)})
+            inner.add("control_wait", inputs={"DURATION": number(0.12)})
+            inner.add("looks_changesizeby", inputs={"CHANGE": number(-8)})
+            inner.add("control_wait", inputs={"DURATION": number(0.12)})
+
+        def idle(inner: BlockBuilder) -> None:
+            inner.add("control_wait", inputs={"DURATION": number(0.1)})
+
+        body.conditional(
+            Expression(
+                "operator_equals",
+                inputs={
+                    "OPERAND1": variable("Is Generating", variables),
+                    "OPERAND2": number(1),
+                },
+            ),
+            while_generating,
+            else_body=idle,
+        )
+
+    pulse.forever(pulse_once)
 
 
 def _build_text_engine(
@@ -2073,7 +3055,7 @@ def _build_text_engine(
     flag.add("event_whenflagclicked", top_level=True)
     flag.set_variable("Is clone", number(0))
     flag.set_variable("Text Cursor X", number(-220))
-    flag.set_variable("Text Cursor Y", number(150))
+    flag.set_variable("Text Cursor Y", number(100))
     flag.add("looks_hide")
 
     clone = BlockBuilder(blocks, variables, shared_lists)
@@ -2108,7 +3090,7 @@ def _build_text_engine(
 
         def reset_original(original: BlockBuilder) -> None:
             original.set_variable("Text Cursor X", number(-220))
-            original.set_variable("Text Cursor Y", number(150))
+            original.set_variable("Text Cursor Y", number(100))
             original.add("looks_hide")
 
         body.conditional(
@@ -2324,6 +3306,7 @@ def build_full_project(
     heads: int,
     layer_count: int,
     ui_concept: dict,
+    logo_png: bytes,
 ) -> tuple[dict, dict[str, bytes]]:
     if generation_length < 1:
         raise ValueError("Generation length must be positive.")
@@ -2344,14 +3327,6 @@ def build_full_project(
             + ", ".join(sorted(missing_targets))
         )
     stage = copy.deepcopy(ui_targets["Stage"])
-    cursor_id = next(
-        (
-            message_id
-            for message_id, message in stage.get("broadcasts", {}).items()
-            if message == "Cursor"
-        ),
-        None,
-    )
     response_id = next(
         (
             message_id
@@ -2360,14 +3335,23 @@ def build_full_project(
         ),
         None,
     )
-    if cursor_id is None or response_id is None:
-        raise ValueError("UI concept must define Cursor and Response broadcasts.")
+    if response_id is None:
+        raise ValueError("UI concept must define a Response broadcast.")
     broadcast_ids = {
         "Thinking": uuid.uuid4().hex,
         "Clear Text": uuid.uuid4().hex,
         "Draw Word": uuid.uuid4().hex,
         "Scroll Text": uuid.uuid4().hex,
         "Move Text Cursor": uuid.uuid4().hex,
+        "Submit Prompt": uuid.uuid4().hex,
+        "Focus Composer": uuid.uuid4().hex,
+        "First Token": uuid.uuid4().hex,
+        "Clear Composer Text": uuid.uuid4().hex,
+        "Append Composer Glyph": uuid.uuid4().hex,
+        "Move Composer Cursor": uuid.uuid4().hex,
+        "Shift Composer Glyphs": uuid.uuid4().hex,
+        "Move Composer Glyphs": uuid.uuid4().hex,
+        "Composer Layout Changed": uuid.uuid4().hex,
     }
     broadcast_ids["Response"] = response_id
     stage.setdefault("broadcasts", {}).update(
@@ -2375,19 +3359,58 @@ def build_full_project(
     )
     shared_variables = {
         name: uuid.uuid4().hex
-        for name in ("Text Token Index", "Text Cursor X", "Text Cursor Y")
+        for name in (
+            "Text Token Index",
+            "Text Cursor X",
+            "Text Cursor Y",
+            "Is Generating",
+        )
     }
+    input_variables = {
+        name: uuid.uuid4().hex
+        for name in (
+            "Composer Text",
+            "Composer Input Active",
+            "Composer Cursor X",
+            "Composer Cursor Y",
+            "Composer Base Y",
+            "Composer Line Count",
+            "Composer Character",
+            "Composer Glyph Index",
+            "Composer Scan Position",
+            "Composer Rebuilt Text",
+            "Composer Move Delta",
+        )
+    }
+    all_variables = {**shared_variables, **input_variables}
     stage.setdefault("variables", {}).update(
         {
             shared_variables["Text Token Index"]: ["Text Token Index", 0],
             shared_variables["Text Cursor X"]: ["Text Cursor X", -220],
-            shared_variables["Text Cursor Y"]: ["Text Cursor Y", 150],
+            shared_variables["Text Cursor Y"]: ["Text Cursor Y", 100],
+            shared_variables["Is Generating"]: ["Is Generating", 0],
+            input_variables["Composer Text"]: ["Composer Text", ""],
+            input_variables["Composer Input Active"]: ["Composer Input Active", 0],
+            input_variables["Composer Cursor X"]: ["Composer Cursor X", -156],
+            input_variables["Composer Cursor Y"]: ["Composer Cursor Y", 0],
+            input_variables["Composer Base Y"]: ["Composer Base Y", 0],
+            input_variables["Composer Line Count"]: ["Composer Line Count", 1],
+            input_variables["Composer Character"]: ["Composer Character", ""],
+            input_variables["Composer Glyph Index"]: ["Composer Glyph Index", 1],
+            input_variables["Composer Scan Position"]: ["Composer Scan Position", 1],
+            input_variables["Composer Rebuilt Text"]: ["Composer Rebuilt Text", ""],
+            input_variables["Composer Move Delta"]: ["Composer Move Delta", 0],
         }
     )
     shared_lists = {"Text Vocabulary": uuid.uuid4().hex}
     stage.setdefault("lists", {})[shared_lists["Text Vocabulary"]] = [
         "Text Vocabulary",
         words,
+    ]
+    input_lists = {"Composer Glyphs": uuid.uuid4().hex}
+    stage.setdefault("lists", {})[input_lists["Composer Glyphs"]] = [
+        "Composer Glyphs",
+        [chr(code) for code in range(32, 127)],
     ]
 
     sprite = build_full_sprite(
@@ -2399,38 +3422,56 @@ def build_full_project(
         context_length,
         heads,
         layer_count,
-        cursor_id,
         broadcast_ids["Thinking"],
         response_id,
         broadcast_ids["Clear Text"],
         broadcast_ids["Draw Word"],
+        broadcast_ids["Submit Prompt"],
+        broadcast_ids["First Token"],
+        input_variables,
         shared_variables,
         shared_lists,
     )
-    _add_response_animation(sprite, response_id)
+    ai_cursor = copy.deepcopy(ui_targets["AI Output Cursor"])
+    ai_cursor["layerOrder"] = 7
+    ai_cursor["visible"] = False
+    _add_response_animation(ai_cursor, broadcast_ids, shared_variables)
     text_engine, text_assets = _build_text_engine(
         words, broadcast_ids, shared_variables, shared_lists
     )
     text_cursor, cursor_assets = _build_text_cursor(
         broadcast_ids, shared_variables
     )
-    composer = copy.deepcopy(ui_targets["Composer"])
-    composer_cursor = copy.deepcopy(ui_targets["Composer Cursor"])
+    composer, composer_text_engine, composer_cursor, composer_assets = (
+        _build_composer(
+            broadcast_ids,
+            {**shared_variables, **input_variables},
+            input_lists,
+        )
+    )
     thinking = copy.deepcopy(ui_targets["Thinking animation"])
     thinking["visible"] = False
     _add_broadcast_receiver(
         thinking, "Thinking", broadcast_ids["Thinking"], "looks_show"
     )
     _add_broadcast_receiver(thinking, "Response", response_id, "looks_hide")
+    _add_broadcast_receiver(
+        thinking, "First Token", broadcast_ids["First Token"], "looks_hide"
+    )
     _add_flag_receiver(thinking, "looks_hide")
+    branding, branding_assets = _build_branding(logo_png, broadcast_ids)
+    composer_assets.update(branding_assets)
     project = {
         "targets": [
             stage,
+            *branding,
             composer,
             composer_cursor,
             sprite,
             text_engine,
             text_cursor,
+            composer_text_engine,
+            ai_cursor,
             thinking,
         ],
         "monitors": [],
@@ -2438,10 +3479,16 @@ def build_full_project(
         "meta": {
             "semver": "3.0.0",
             "vm": ui_concept.get("meta", {}).get("vm", "0.2.0"),
-            "agent": "TinyGPT Scratch exporter",
+            "agent": "Basalt Labs - Basalt 1 Story",
+            "name": "Basalt 1 Story",
+            "description": (
+                "A TinyGPT-powered story maker by Basalt Labs. Type a prompt, "
+                "press Enter, and watch a story unfold."
+            ),
         },
     }
     text_assets.update(cursor_assets)
+    text_assets.update(composer_assets)
     return project, text_assets
 
 
@@ -2522,13 +3569,13 @@ def write_sb3(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Export a reduced-width, full-depth TinyGPT transformer as a "
-            "Scratch .sb3."
+            "Export TinyGPT as the branded Basalt 1 Story Scratch project."
         )
     )
     parser.add_argument("--checkpoint", type=Path, default=Path("tinygpt.pt"))
     parser.add_argument("--vocab", type=Path, default=Path("vocab.json"))
     parser.add_argument("--ui-project", type=Path, default=Path("Basalt-1 UI.sb3"))
+    parser.add_argument("--logo", type=Path, default=Path("basalt.png"))
     parser.add_argument("--output", type=Path, default=Path("tinygpt_scratch_demo.sb3"))
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--dimensions", type=int, default=48)
@@ -2570,6 +3617,7 @@ def main() -> None:
         heads,
         layers,
         ui_concept,
+        args.logo.read_bytes(),
     )
     ui_assets.update(text_assets)
     write_sb3(project, args.output, ui_assets)
