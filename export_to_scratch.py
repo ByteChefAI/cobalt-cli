@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import html
 import json
 import math
 import uuid
@@ -34,6 +35,7 @@ class Expression:
     opcode: str
     inputs: dict[str, object] = field(default_factory=dict)
     fields: dict[str, list[str | None]] = field(default_factory=dict)
+    shadow: bool = False
 
 
 @dataclass
@@ -66,7 +68,7 @@ class BlockBuilder:
         if isinstance(value, Literal):
             return [1, [value.scratch_type, str(value.value)]]
         if isinstance(value, Expression):
-            return [2, self._expression(value, parent)]
+            return [1 if value.shadow else 2, self._expression(value, parent)]
         if isinstance(value, Substack):
             return [2, value.first_block] if value.first_block else [2, None]
         raise TypeError(f"Unsupported Scratch block input: {value!r}")
@@ -79,7 +81,7 @@ class BlockBuilder:
             "parent": parent,
             "inputs": {},
             "fields": expression.fields.copy(),
-            "shadow": False,
+            "shadow": expression.shadow,
             "topLevel": False,
         }
         self.blocks[block_id] = block
@@ -959,6 +961,10 @@ def build_full_sprite(
     cursor_broadcast_id: str,
     thinking_broadcast_id: str,
     response_broadcast_id: str,
+    clear_text_broadcast_id: str,
+    draw_word_broadcast_id: str,
+    shared_variables: dict[str, str],
+    shared_lists: dict[str, str],
 ) -> dict:
     variables_names = [
         "Prompt",
@@ -1003,8 +1009,10 @@ def build_full_sprite(
         "Logits",
     ]
     variables = {name: uuid.uuid4().hex for name in variables_names}
+    variables.update(shared_variables)
     lists = {name: uuid.uuid4().hex for name in activation_names}
     lists["Vocabulary"] = uuid.uuid4().hex
+    lists.update(shared_lists)
     weight_shards: dict[str, list[tuple[str, int, int]]] = {}
     for key, values in weights.items():
         shards = []
@@ -1406,6 +1414,7 @@ def build_full_sprite(
         fields={"BROADCAST_OPTION": ["Cursor", cursor_broadcast_id]},
         top_level=True,
     )
+    builder.broadcast("Clear Text", clear_text_broadcast_id)
     for list_name in activation_names:
         builder.delete_all(list_name)
     builder.set_variable("Output", text(""))
@@ -1442,6 +1451,8 @@ def build_full_sprite(
                 use_unknown,
             )
             inner.add_to_list("History", v("Current token"))
+            inner.set_variable("Text Token Index", v("Current token"))
+            inner.broadcast("Draw Word", draw_word_broadcast_id)
 
             def start_output(output: BlockBuilder) -> None:
                 output.set_variable("Output", v("Current word"))
@@ -1834,6 +1845,8 @@ def build_full_sprite(
             use_best_if_needed,
         )
         body.add_to_list("History", v("Next token"))
+        body.set_variable("Text Token Index", v("Next token"))
+        body.broadcast("Draw Word", draw_word_broadcast_id)
         body.set_variable(
             "Output",
             Expression(
@@ -1850,8 +1863,6 @@ def build_full_sprite(
                 },
             ),
         )
-        body.add("looks_say", inputs={"MESSAGE": v("Output")})
-
         def trim_history(inner: BlockBuilder) -> None:
             inner.delete_list_item("History", number(1))
 
@@ -1868,6 +1879,14 @@ def build_full_sprite(
 
     builder.repeat(number(generation_length), generate_token)
     builder.broadcast("Response", response_broadcast_id)
+
+    reset = BlockBuilder(blocks, variables, lists)
+    reset.add("event_whenflagclicked", top_level=True)
+    reset.set_variable("Output", text(""))
+    reset.set_variable("Text Token Index", number(0))
+    reset.broadcast("Clear Text", clear_text_broadcast_id)
+    reset.add("looks_setsizeto", inputs={"SIZE": number(92)})
+
     return {
         "isStage": False,
         "name": "AI Output Cursor",
@@ -1934,6 +1953,12 @@ def _add_broadcast_receiver(
     builder.add(action)
 
 
+def _add_flag_receiver(target: dict, action: str) -> None:
+    builder = BlockBuilder(target["blocks"], {}, {})
+    builder.add("event_whenflagclicked", top_level=True)
+    builder.add(action)
+
+
 def _add_response_animation(target: dict, response_broadcast_id: str) -> None:
     builder = BlockBuilder(target["blocks"], {}, {})
     builder.add(
@@ -1950,6 +1975,293 @@ def _add_response_animation(target: dict, response_broadcast_id: str) -> None:
         body.add("control_wait", inputs={"DURATION": number(0.08)})
 
     builder.repeat(number(3), pulse)
+
+
+def _build_text_engine(
+    words: list[str],
+    broadcast_ids: dict[str, str],
+    shared_variables: dict[str, str],
+    shared_lists: dict[str, str],
+) -> tuple[dict, dict[str, bytes]]:
+    local_names = ["Glyph index", "Glyph X", "Glyph Y", "Word width", "Is clone"]
+    local_variables = {name: uuid.uuid4().hex for name in local_names}
+    variables = {**shared_variables, **local_variables}
+    blocks: dict[str, dict] = {}
+
+    def v(name: str) -> Expression:
+        return variable(name, variables)
+
+    def comparison(opcode: str, left: object, right: object) -> Expression:
+        return Expression(opcode, inputs={"OPERAND1": left, "OPERAND2": right})
+
+    def not_a_clone(body: BlockBuilder, action: Callable[[BlockBuilder], None]) -> None:
+        body.conditional(
+            comparison("operator_equals", v("Is clone"), number(0)),
+            action,
+        )
+
+    def draw_word(body: BlockBuilder) -> None:
+        body.set_variable("Glyph index", v("Text Token Index"))
+        body.set_variable(
+            "Word width",
+            operator(
+                "operator_add",
+                operator(
+                    "operator_multiply",
+                    Expression(
+                        "operator_length",
+                        inputs={
+                            "STRING": list_item(
+                                "Text Vocabulary", v("Glyph index"), shared_lists
+                            )
+                        },
+                    ),
+                    number(8),
+                ),
+                number(4),
+            ),
+        )
+
+        def wrap_line(wrap: BlockBuilder) -> None:
+            wrap.set_variable("Text Cursor X", number(-220))
+            wrap.change_variable("Text Cursor Y", number(-24))
+
+        body.conditional(
+            comparison(
+                "operator_gt",
+                operator("operator_add", v("Text Cursor X"), v("Word width")),
+                number(220),
+            ),
+            wrap_line,
+        )
+
+        def scroll_output(scroll: BlockBuilder) -> None:
+            scroll.broadcast("Scroll Text", broadcast_ids["Scroll Text"])
+            scroll.add("control_wait", inputs={"DURATION": number(0.02)})
+            scroll.change_variable("Text Cursor Y", number(24))
+
+        body.conditional(
+            comparison("operator_lt", v("Text Cursor Y"), number(-150)),
+            scroll_output,
+        )
+        body.set_variable(
+            "Glyph X",
+            operator(
+                "operator_add",
+                v("Text Cursor X"),
+                operator("operator_divide", v("Word width"), number(2)),
+            ),
+        )
+        body.set_variable("Glyph Y", v("Text Cursor Y"))
+        body.add(
+            "control_create_clone_of",
+            inputs={
+                "CLONE_OPTION": Expression(
+                    "control_create_clone_of_menu",
+                    fields={"CLONE_OPTION": ["_myself_", None]},
+                    shadow=True,
+                )
+            },
+        )
+        body.change_variable(
+            "Text Cursor X",
+            operator("operator_add", v("Word width"), number(8)),
+        )
+        body.broadcast("Move Text Cursor", broadcast_ids["Move Text Cursor"])
+
+    flag = BlockBuilder(blocks, variables, shared_lists)
+    flag.add("event_whenflagclicked", top_level=True)
+    flag.set_variable("Is clone", number(0))
+    flag.set_variable("Text Cursor X", number(-220))
+    flag.set_variable("Text Cursor Y", number(150))
+    flag.add("looks_hide")
+
+    clone = BlockBuilder(blocks, variables, shared_lists)
+    clone.add("control_start_as_clone", top_level=True)
+    clone.set_variable("Is clone", number(1))
+    clone.add(
+        "looks_switchcostumeto", inputs={"COSTUME": v("Glyph index")}
+    )
+    clone.add(
+        "motion_gotoxy", inputs={"X": v("Glyph X"), "Y": v("Glyph Y")}
+    )
+    clone.add("looks_show")
+
+    draw = BlockBuilder(blocks, variables, shared_lists)
+    draw.add(
+        "event_whenbroadcastreceived",
+        fields={"BROADCAST_OPTION": ["Draw Word", broadcast_ids["Draw Word"]]},
+        top_level=True,
+    )
+    not_a_clone(draw, draw_word)
+
+    clear = BlockBuilder(blocks, variables, shared_lists)
+    clear.add(
+        "event_whenbroadcastreceived",
+        fields={"BROADCAST_OPTION": ["Clear Text", broadcast_ids["Clear Text"]]},
+        top_level=True,
+    )
+
+    def clear_target(body: BlockBuilder) -> None:
+        def remove_clone(clone: BlockBuilder) -> None:
+            clone.add("control_delete_this_clone")
+
+        def reset_original(original: BlockBuilder) -> None:
+            original.set_variable("Text Cursor X", number(-220))
+            original.set_variable("Text Cursor Y", number(150))
+            original.add("looks_hide")
+
+        body.conditional(
+            comparison("operator_gt", v("Is clone"), number(0)), remove_clone
+        )
+        body.conditional(
+            comparison("operator_equals", v("Is clone"), number(0)),
+            reset_original,
+        )
+
+    clear_target(clear)
+
+    scroll = BlockBuilder(blocks, variables, shared_lists)
+    scroll.add(
+        "event_whenbroadcastreceived",
+        fields={"BROADCAST_OPTION": ["Scroll Text", broadcast_ids["Scroll Text"]]},
+        top_level=True,
+    )
+
+    def scroll_clone(body: BlockBuilder) -> None:
+        def move_clone(clone: BlockBuilder) -> None:
+            clone.change_variable("Glyph Y", number(24))
+            clone.add(
+                "motion_gotoxy", inputs={"X": v("Glyph X"), "Y": v("Glyph Y")}
+            )
+
+        body.conditional(
+            comparison("operator_gt", v("Is clone"), number(0)), move_clone
+        )
+
+    scroll_clone(scroll)
+
+    costume_assets: dict[str, bytes] = {}
+    costumes = []
+    for index, word in enumerate(words, start=1):
+        width = max(8, len(word) * 8 + 4)
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="18" '
+            f'viewBox="0 0 {width} 18">'
+            f'<text x="2" y="14" fill="#ececf1" font-family="monospace" '
+            f'font-size="12">{html.escape(word)}</text></svg>'
+        ).encode("utf-8")
+        asset_id = hashlib.md5(svg).hexdigest()
+        costumes.append(
+            {
+                "name": word[:32] or f"token {index}",
+                "bitmapResolution": 1,
+                "dataFormat": "svg",
+                "assetId": asset_id,
+                "md5ext": f"{asset_id}.svg",
+                "rotationCenterX": width / 2,
+                "rotationCenterY": 9,
+            }
+        )
+        costume_assets[f"{asset_id}.svg"] = svg
+    target = {
+        "isStage": False,
+        "name": "Text Engine",
+        "variables": {
+            local_variables[name]: [name, 0] for name in local_names
+        },
+        "lists": {},
+        "broadcasts": {},
+        "blocks": blocks,
+        "comments": {},
+        "currentCostume": 0,
+        "costumes": costumes,
+        "sounds": [],
+        "volume": 100,
+        "layerOrder": 5,
+        "visible": False,
+        "x": -220,
+        "y": 150,
+        "size": 100,
+        "direction": 90,
+        "draggable": False,
+        "rotationStyle": "all around",
+    }
+    return target, costume_assets
+
+
+def _build_text_cursor(
+    broadcast_ids: dict[str, str],
+    shared_variables: dict[str, str],
+) -> tuple[dict, dict[str, bytes]]:
+    blocks: dict[str, dict] = {}
+    flag = BlockBuilder(blocks, shared_variables, {})
+    flag.add("event_whenflagclicked", top_level=True)
+    flag.add("looks_hide")
+    move = BlockBuilder(blocks, shared_variables, {})
+    move.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Move Text Cursor",
+                broadcast_ids["Move Text Cursor"],
+            ]
+        },
+        top_level=True,
+    )
+    move.add(
+        "motion_gotoxy",
+        inputs={
+            "X": variable("Text Cursor X", shared_variables),
+            "Y": variable("Text Cursor Y", shared_variables),
+        },
+    )
+    move.add("looks_show")
+    for name in ("Clear Text", "Response"):
+        receiver = BlockBuilder(blocks, shared_variables, {})
+        receiver.add(
+            "event_whenbroadcastreceived",
+            fields={"BROADCAST_OPTION": [name, broadcast_ids[name]]},
+            top_level=True,
+        )
+        receiver.add("looks_hide")
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="3" height="16" '
+        'viewBox="0 0 3 16"><rect width="3" height="16" '
+        'fill="#ececf1"/></svg>'
+    ).encode("utf-8")
+    asset_id = hashlib.md5(svg).hexdigest()
+    return {
+        "isStage": False,
+        "name": "Text Cursor",
+        "variables": {},
+        "lists": {},
+        "broadcasts": {},
+        "blocks": blocks,
+        "comments": {},
+        "currentCostume": 0,
+        "costumes": [
+            {
+                "name": "cursor",
+                "bitmapResolution": 1,
+                "dataFormat": "svg",
+                "assetId": asset_id,
+                "md5ext": f"{asset_id}.svg",
+                "rotationCenterX": 1.5,
+                "rotationCenterY": 8,
+            }
+        ],
+        "sounds": [],
+        "volume": 100,
+        "layerOrder": 6,
+        "visible": False,
+        "x": -220,
+        "y": 150,
+        "size": 100,
+        "direction": 90,
+        "draggable": False,
+        "rotationStyle": "all around",
+    }, {f"{asset_id}.svg": svg}
 
 
 def build_project(
@@ -2012,7 +2324,7 @@ def build_full_project(
     heads: int,
     layer_count: int,
     ui_concept: dict,
-) -> dict:
+) -> tuple[dict, dict[str, bytes]]:
     if generation_length < 1:
         raise ValueError("Generation length must be positive.")
     if len(words) < 3 or words[0] != "<UNK>":
@@ -2050,8 +2362,33 @@ def build_full_project(
     )
     if cursor_id is None or response_id is None:
         raise ValueError("UI concept must define Cursor and Response broadcasts.")
-    thinking_id = uuid.uuid4().hex
-    stage.setdefault("broadcasts", {})[thinking_id] = "Thinking"
+    broadcast_ids = {
+        "Thinking": uuid.uuid4().hex,
+        "Clear Text": uuid.uuid4().hex,
+        "Draw Word": uuid.uuid4().hex,
+        "Scroll Text": uuid.uuid4().hex,
+        "Move Text Cursor": uuid.uuid4().hex,
+    }
+    broadcast_ids["Response"] = response_id
+    stage.setdefault("broadcasts", {}).update(
+        {broadcast_id: name for name, broadcast_id in broadcast_ids.items()}
+    )
+    shared_variables = {
+        name: uuid.uuid4().hex
+        for name in ("Text Token Index", "Text Cursor X", "Text Cursor Y")
+    }
+    stage.setdefault("variables", {}).update(
+        {
+            shared_variables["Text Token Index"]: ["Text Token Index", 0],
+            shared_variables["Text Cursor X"]: ["Text Cursor X", -220],
+            shared_variables["Text Cursor Y"]: ["Text Cursor Y", 150],
+        }
+    )
+    shared_lists = {"Text Vocabulary": uuid.uuid4().hex}
+    stage.setdefault("lists", {})[shared_lists["Text Vocabulary"]] = [
+        "Text Vocabulary",
+        words,
+    ]
 
     sprite = build_full_sprite(
         words,
@@ -2063,18 +2400,39 @@ def build_full_project(
         heads,
         layer_count,
         cursor_id,
-        thinking_id,
+        broadcast_ids["Thinking"],
         response_id,
+        broadcast_ids["Clear Text"],
+        broadcast_ids["Draw Word"],
+        shared_variables,
+        shared_lists,
     )
     _add_response_animation(sprite, response_id)
+    text_engine, text_assets = _build_text_engine(
+        words, broadcast_ids, shared_variables, shared_lists
+    )
+    text_cursor, cursor_assets = _build_text_cursor(
+        broadcast_ids, shared_variables
+    )
     composer = copy.deepcopy(ui_targets["Composer"])
     composer_cursor = copy.deepcopy(ui_targets["Composer Cursor"])
     thinking = copy.deepcopy(ui_targets["Thinking animation"])
     thinking["visible"] = False
-    _add_broadcast_receiver(thinking, "Thinking", thinking_id, "looks_show")
+    _add_broadcast_receiver(
+        thinking, "Thinking", broadcast_ids["Thinking"], "looks_show"
+    )
     _add_broadcast_receiver(thinking, "Response", response_id, "looks_hide")
-    return {
-        "targets": [stage, composer, composer_cursor, sprite, thinking],
+    _add_flag_receiver(thinking, "looks_hide")
+    project = {
+        "targets": [
+            stage,
+            composer,
+            composer_cursor,
+            sprite,
+            text_engine,
+            text_cursor,
+            thinking,
+        ],
         "monitors": [],
         "extensions": [],
         "meta": {
@@ -2083,6 +2441,8 @@ def build_full_project(
             "agent": "TinyGPT Scratch exporter",
         },
     }
+    text_assets.update(cursor_assets)
+    return project, text_assets
 
 
 def write_sb3(
@@ -2200,7 +2560,7 @@ def main() -> None:
         args.feedforward,
         args.context_length,
     )
-    project = build_full_project(
+    project, text_assets = build_full_project(
         words,
         weights,
         args.generation_length,
@@ -2211,6 +2571,7 @@ def main() -> None:
         layers,
         ui_concept,
     )
+    ui_assets.update(text_assets)
     write_sb3(project, args.output, ui_assets)
     print(
         f"Created {args.output} with {layers} layers, {heads} heads, "
