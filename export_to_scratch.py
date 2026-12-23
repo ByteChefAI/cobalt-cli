@@ -22,6 +22,7 @@ from typing import Callable
 
 
 MAX_PROJECT_JSON_BYTES = 4_500_000
+WEIGHT_QUANTIZATION_MAX = 2047
 
 
 @dataclass
@@ -995,6 +996,12 @@ def build_full_sprite(
     shared_variables: dict[str, str],
     shared_lists: dict[str, str],
 ) -> dict:
+    weight_scales: dict[str, float] = {}
+    for name, values in weights.items():
+        max_abs = max((abs(value) for value in values), default=0.0)
+        scale = max_abs / WEIGHT_QUANTIZATION_MAX if max_abs else 1.0
+        weight_scales[name] = scale
+        weights[name] = [round(value / scale) for value in values]
     variables_names = [
         "Prompt",
         "Current word",
@@ -1067,7 +1074,7 @@ def build_full_sprite(
                 label = f"{label} {part + 1}"
             scratch_lists[lists[shard_key]] = [
                 label[:40],
-                [round(value, 6) for value in values[start : start + size]],
+                [int(value) for value in values[start : start + size]],
             ]
     builder = BlockBuilder(blocks, variables, lists)
 
@@ -1079,7 +1086,10 @@ def build_full_sprite(
 
     def w(name: str, index: object) -> Expression:
         shard_key = weight_shards[name][0][0]
-        return list_item(shard_key, index, lists)
+        return multiply(
+            list_item(shard_key, index, lists),
+            number(round(weight_scales[name], 12)),
+        )
 
     def matrix_weight(
         body: BlockBuilder, key: str, index: object
@@ -1131,7 +1141,10 @@ def build_full_sprite(
                 )
 
             body.conditional(condition, load_shard)
-        return v("Temporary weight")
+        return multiply(
+            v("Temporary weight"),
+            number(round(weight_scales[key], 12)),
+        )
 
     def add(left: object, right: object) -> Expression:
         return operator("operator_add", left, right)
@@ -1981,6 +1994,23 @@ def load_ui_concept(path: Path) -> tuple[dict, dict[str, bytes]]:
         }
     if not isinstance(project, dict) or not isinstance(project.get("targets"), list):
         raise ValueError("UI concept must contain a Scratch 3 project.")
+    stage = next(
+        (target for target in project["targets"] if target.get("isStage")),
+        None,
+    )
+    if stage:
+        for costume in stage.get("costumes", []):
+            if costume.get("dataFormat") != "svg":
+                continue
+            old_name = costume["md5ext"]
+            svg = assets[old_name].replace(b"#262626", b"#242424")
+            if svg == assets[old_name]:
+                continue
+            asset_id = hashlib.md5(svg).hexdigest()
+            costume["assetId"] = asset_id
+            costume["md5ext"] = f"{asset_id}.svg"
+            del assets[old_name]
+            assets[costume["md5ext"]] = svg
     return project, assets
 
 
@@ -2106,7 +2136,7 @@ def _build_composer(
             "layerOrder": 4,
             "visible": True,
             "x": 0,
-            "y": 0,
+            "y": -56,
             "size": 100,
             "direction": 90,
             "draggable": False,
@@ -2120,8 +2150,8 @@ def _build_composer(
         ("Composer Text", text("")),
         ("Composer Input Active", number(0)),
         ("Composer Cursor X", number(-156)),
-        ("Composer Cursor Y", number(0)),
-        ("Composer Base Y", number(0)),
+        ("Composer Cursor Y", number(-56)),
+        ("Composer Base Y", number(-56)),
         ("Composer Line Count", number(1)),
         ("Composer Character", text("")),
         ("Composer Glyph Index", number(1)),
@@ -2130,7 +2160,7 @@ def _build_composer(
         ("Composer Move Delta", number(0)),
     ):
         flag.set_variable(name, value)
-    flag.add("motion_gotoxy", inputs={"X": number(0), "Y": number(0)})
+    flag.add("motion_gotoxy", inputs={"X": number(0), "Y": number(-56)})
     flag.add(
         "looks_switchcostumeto", inputs={"COSTUME": text("Input 1 line")}
     )
@@ -2283,13 +2313,6 @@ def _build_composer(
     for punctuation in (".", ",", "?", "!", "'", "-", ":", ";"):
         add_key_handler(punctuation, punctuation)
 
-    backspace = BlockBuilder(composer_blocks, variables, lists)
-    backspace.add(
-        "event_whenkeypressed",
-        fields={"KEY_OPTION": ["backspace", None]},
-        top_level=True,
-    )
-
     def remove_character(body: BlockBuilder) -> None:
         def rebuild_if_nonempty(inner: BlockBuilder) -> None:
             inner.set_variable("Composer Rebuilt Text", text(""))
@@ -2384,10 +2407,17 @@ def _build_composer(
             rebuild_if_nonempty,
         )
 
-    backspace.conditional(
-        compare("operator_equals", v("Composer Input Active"), number(1)),
-        remove_character,
-    )
+    for key_name in ("backspace", "left arrow"):
+        delete_handler = BlockBuilder(composer_blocks, variables, lists)
+        delete_handler.add(
+            "event_whenkeypressed",
+            fields={"KEY_OPTION": [key_name, None]},
+            top_level=True,
+        )
+        delete_handler.conditional(
+            compare("operator_equals", v("Composer Input Active"), number(1)),
+            remove_character,
+        )
 
     enter = BlockBuilder(composer_blocks, variables, lists)
     enter.add(
@@ -2459,10 +2489,10 @@ def _build_composer(
     )
 
     def descend(body: BlockBuilder) -> None:
-        body.change_variable("Composer Base Y", number(-15))
-        body.change_variable("Composer Cursor Y", number(-15))
-        body.change_variable("Composer Move Delta", number(-15))
-        body.add("motion_changeyby", inputs={"DY": number(-15)})
+        body.change_variable("Composer Base Y", number(-8))
+        body.change_variable("Composer Cursor Y", number(-8))
+        body.change_variable("Composer Move Delta", number(-8))
+        body.add("motion_changeyby", inputs={"DY": number(-8)})
         body.broadcast("Move Composer Glyphs", broadcast_ids["Move Composer Glyphs"])
         body.broadcast("Move Composer Cursor", broadcast_ids["Move Composer Cursor"])
         body.add("control_wait", inputs={"DURATION": number(0.03)})
@@ -2774,69 +2804,18 @@ def _build_composer_cursor(
     return target, assets
 
 
-def _build_branding(
-    logo_png: bytes,
+def _build_prompt_hint(
     broadcast_ids: dict[str, str],
-) -> tuple[list[dict], dict[str, bytes]]:
-    if not logo_png.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise ValueError("The Basalt logo must be a PNG image.")
-    logo_costume = _asset_costume("Basalt Labs mark", logo_png, "png", 768, 768)
-    logo = {
-        "isStage": False,
-        "name": "Basalt Labs Logo",
-        "variables": {},
-        "lists": {},
-        "broadcasts": {},
-        "blocks": {},
-        "comments": {},
-        "currentCostume": 0,
-        "costumes": [logo_costume],
-        "sounds": [],
-        "volume": 100,
-        "layerOrder": 12,
-        "visible": True,
-        "x": -205,
-        "y": 151,
-        "size": 7,
-        "direction": 90,
-        "draggable": False,
-        "rotationStyle": "all around",
-    }
-    footer_logo = copy.deepcopy(logo)
-    footer_logo.update(
-        {
-            "name": "Basalt Labs Footer Mark",
-            "x": 218,
-            "y": -160,
-            "size": 3.5,
-            "layerOrder": 12,
-        }
-    )
-    brand_svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="275" height="64" '
-        'viewBox="0 0 275 64">'
-        '<text x="0" y="13" fill="#9da3af" font-family="Arial,sans-serif" '
-        'font-size="10" font-weight="700" letter-spacing="2">BASALT LABS</text>'
-        '<text x="0" y="37" fill="#f4f6fa" font-family="Arial,sans-serif" '
-        'font-size="22" font-weight="700">Basalt 1 Story</text>'
-        '<text x="0" y="55" fill="#9da3af" font-family="Arial,sans-serif" '
-        'font-size="11">A TinyGPT-powered story maker</text></svg>'
-    ).encode("utf-8")
-    brand, brand_assets = _svg_target(
-        "Basalt 1 Story Branding", brand_svg, 275, 64, -30, 146, 12
-    )
+) -> tuple[dict, dict[str, bytes]]:
     hint_svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="48" '
-        'viewBox="0 0 360 48">'
-        '<text x="180" y="19" text-anchor="middle" fill="#f4f6fa" '
+        '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="30" '
+        'viewBox="0 0 360 30">'
+        '<text x="180" y="22" text-anchor="middle" fill="#f4f6fa" '
         'font-family="Arial,sans-serif" font-size="18" font-weight="600">'
-        'What story shall we make?</text>'
-        '<text x="180" y="39" text-anchor="middle" fill="#aeb3bd" '
-        'font-family="Arial,sans-serif" font-size="11">'
-        'Type below, then press Enter or tap the arrow</text></svg>'
+        'What story should we make?</text></svg>'
     ).encode("utf-8")
     hint, hint_assets = _svg_target(
-        "Prompt Hint", hint_svg, 360, 48, 0, 47, 12
+        "Prompt Hint", hint_svg, 360, 30, 0, 50, 12
     )
     hint_flag = BlockBuilder(hint["blocks"], {}, {})
     hint_flag.add("event_whenflagclicked", top_level=True)
@@ -2844,12 +2823,7 @@ def _build_branding(
     _add_broadcast_receiver(
         hint, "Submit Prompt", broadcast_ids["Submit Prompt"], "looks_hide"
     )
-    assets = {
-        logo_costume["md5ext"]: logo_png,
-        **brand_assets,
-        **hint_assets,
-    }
-    return [logo, brand, hint, footer_logo], assets
+    return hint, hint_assets
 
 
 def _add_response_animation(
@@ -3005,14 +2979,14 @@ def _build_text_engine(
         )
 
         def wrap_line(wrap: BlockBuilder) -> None:
-            wrap.set_variable("Text Cursor X", number(-220))
+            wrap.set_variable("Text Cursor X", number(-156))
             wrap.change_variable("Text Cursor Y", number(-24))
 
         body.conditional(
             comparison(
                 "operator_gt",
                 operator("operator_add", v("Text Cursor X"), v("Word width")),
-                number(220),
+                number(156),
             ),
             wrap_line,
         )
@@ -3054,7 +3028,7 @@ def _build_text_engine(
     flag = BlockBuilder(blocks, variables, shared_lists)
     flag.add("event_whenflagclicked", top_level=True)
     flag.set_variable("Is clone", number(0))
-    flag.set_variable("Text Cursor X", number(-220))
+    flag.set_variable("Text Cursor X", number(-156))
     flag.set_variable("Text Cursor Y", number(100))
     flag.add("looks_hide")
 
@@ -3089,7 +3063,7 @@ def _build_text_engine(
             clone.add("control_delete_this_clone")
 
         def reset_original(original: BlockBuilder) -> None:
-            original.set_variable("Text Cursor X", number(-220))
+            original.set_variable("Text Cursor X", number(-156))
             original.set_variable("Text Cursor Y", number(100))
             original.add("looks_hide")
 
@@ -3162,7 +3136,7 @@ def _build_text_engine(
         "volume": 100,
         "layerOrder": 5,
         "visible": False,
-        "x": -220,
+        "x": -156,
         "y": 150,
         "size": 100,
         "direction": 90,
@@ -3237,7 +3211,7 @@ def _build_text_cursor(
         "volume": 100,
         "layerOrder": 6,
         "visible": False,
-        "x": -220,
+        "x": -156,
         "y": 150,
         "size": 100,
         "direction": 90,
@@ -3306,7 +3280,6 @@ def build_full_project(
     heads: int,
     layer_count: int,
     ui_concept: dict,
-    logo_png: bytes,
 ) -> tuple[dict, dict[str, bytes]]:
     if generation_length < 1:
         raise ValueError("Generation length must be positive.")
@@ -3382,18 +3355,17 @@ def build_full_project(
             "Composer Move Delta",
         )
     }
-    all_variables = {**shared_variables, **input_variables}
     stage.setdefault("variables", {}).update(
         {
             shared_variables["Text Token Index"]: ["Text Token Index", 0],
-            shared_variables["Text Cursor X"]: ["Text Cursor X", -220],
+            shared_variables["Text Cursor X"]: ["Text Cursor X", -156],
             shared_variables["Text Cursor Y"]: ["Text Cursor Y", 100],
             shared_variables["Is Generating"]: ["Is Generating", 0],
             input_variables["Composer Text"]: ["Composer Text", ""],
             input_variables["Composer Input Active"]: ["Composer Input Active", 0],
             input_variables["Composer Cursor X"]: ["Composer Cursor X", -156],
-            input_variables["Composer Cursor Y"]: ["Composer Cursor Y", 0],
-            input_variables["Composer Base Y"]: ["Composer Base Y", 0],
+            input_variables["Composer Cursor Y"]: ["Composer Cursor Y", -56],
+            input_variables["Composer Base Y"]: ["Composer Base Y", -56],
             input_variables["Composer Line Count"]: ["Composer Line Count", 1],
             input_variables["Composer Character"]: ["Composer Character", ""],
             input_variables["Composer Glyph Index"]: ["Composer Glyph Index", 1],
@@ -3432,8 +3404,14 @@ def build_full_project(
         shared_variables,
         shared_lists,
     )
-    ai_cursor = copy.deepcopy(ui_targets["AI Output Cursor"])
-    ai_cursor["layerOrder"] = 7
+    ai_cursor_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
+        'viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" '
+        'fill="#00afff"/></svg>'
+    ).encode("utf-8")
+    ai_cursor, cursor_dot_assets = _svg_target(
+        "AI Output Cursor", ai_cursor_svg, 24, 24, -156, 100, 7
+    )
     ai_cursor["visible"] = False
     _add_response_animation(ai_cursor, broadcast_ids, shared_variables)
     text_engine, text_assets = _build_text_engine(
@@ -3459,12 +3437,13 @@ def build_full_project(
         thinking, "First Token", broadcast_ids["First Token"], "looks_hide"
     )
     _add_flag_receiver(thinking, "looks_hide")
-    branding, branding_assets = _build_branding(logo_png, broadcast_ids)
-    composer_assets.update(branding_assets)
+    prompt_hint, hint_assets = _build_prompt_hint(broadcast_ids)
+    composer_assets.update(hint_assets)
+    composer_assets.update(cursor_dot_assets)
     project = {
         "targets": [
             stage,
-            *branding,
+            prompt_hint,
             composer,
             composer_cursor,
             sprite,
@@ -3479,11 +3458,11 @@ def build_full_project(
         "meta": {
             "semver": "3.0.0",
             "vm": ui_concept.get("meta", {}).get("vm", "0.2.0"),
-            "agent": "Basalt Labs - Basalt 1 Story",
-            "name": "Basalt 1 Story",
+            "agent": "TinyGPT Scratch exporter",
+            "name": "TinyGPT Story Generator",
             "description": (
-                "A TinyGPT-powered story maker by Basalt Labs. Type a prompt, "
-                "press Enter, and watch a story unfold."
+                "A TinyGPT-powered story generator. Type a prompt, press "
+                "Enter, and watch a story unfold."
             ),
         },
     }
@@ -3569,18 +3548,17 @@ def write_sb3(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Export TinyGPT as the branded Basalt 1 Story Scratch project."
+            "Export TinyGPT as a Scratch story-generation project."
         )
     )
     parser.add_argument("--checkpoint", type=Path, default=Path("tinygpt.pt"))
     parser.add_argument("--vocab", type=Path, default=Path("vocab.json"))
     parser.add_argument("--ui-project", type=Path, default=Path("Basalt-1 UI.sb3"))
-    parser.add_argument("--logo", type=Path, default=Path("basalt.png"))
     parser.add_argument("--output", type=Path, default=Path("tinygpt_scratch_demo.sb3"))
-    parser.add_argument("--max-tokens", type=int, default=512)
-    parser.add_argument("--dimensions", type=int, default=48)
-    parser.add_argument("--feedforward", type=int, default=192)
-    parser.add_argument("--context-length", type=int, default=16)
+    parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--dimensions", type=int, default=80)
+    parser.add_argument("--feedforward", type=int, default=320)
+    parser.add_argument("--context-length", type=int, default=128)
     parser.add_argument("--generation-length", type=int, default=64)
     args = parser.parse_args()
     if args.max_tokens < 3:
@@ -3617,7 +3595,6 @@ def main() -> None:
         heads,
         layers,
         ui_concept,
-        args.logo.read_bytes(),
     )
     ui_assets.update(text_assets)
     write_sb3(project, args.output, ui_assets)
