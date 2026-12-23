@@ -3557,9 +3557,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, default=Path("tinygpt_scratch_demo.sb3"))
     parser.add_argument("--max-tokens", type=int, default=1159)
     parser.add_argument("--dimensions", type=int, default=80)
-    parser.add_argument("--feedforward", type=int, default=336)
+    parser.add_argument("--feedforward", type=int, default=328)
     parser.add_argument("--context-length", type=int, default=128)
-    parser.add_argument("--generation-length", type=int, default=64)
+    parser.add_argument("--generation-length", type=int, default=100)
     args = parser.parse_args()
     if args.max_tokens < 3:
         parser.error("--max-tokens must be at least 3 (including <UNK>).")
