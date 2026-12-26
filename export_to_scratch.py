@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Export a Scratch-runnable projection of TinyGPT's transformer checkpoint.
+"""Export a Scratch-runnable projection of the trained transformer checkpoint.
 
-The defaults retain all transformer layers and attention heads while reducing
-the model width, feed-forward layer, context, and vocabulary to fit Scratch's
-project JSON save limit and runtime constraints.
+The defaults retain every layer, attention head, and context position, using
+per-tensor 12-bit quantization and narrower dimensions and vocabulary to fit
+Scratch's project JSON save limit.
 """
 
 from __future__ import annotations
@@ -14,15 +14,18 @@ import hashlib
 import html
 import json
 import math
+import re
 import uuid
 import zipfile
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 
 MAX_PROJECT_JSON_BYTES = 4_500_000
-WEIGHT_QUANTIZATION_MAX = 2047
+WEIGHT_QUANTIZATION_BITS = 12
+WEIGHT_QUANTIZATION_MAX = (1 << (WEIGHT_QUANTIZATION_BITS - 1)) - 1
 
 
 @dataclass
@@ -47,6 +50,8 @@ class Substack:
 class BlockBuilder:
     """Build a Scratch block stack and its nested reporter blocks."""
 
+    _used_ids: set[str] = set()
+
     def __init__(
         self,
         blocks: dict[str, dict],
@@ -63,7 +68,12 @@ class BlockBuilder:
 
     @staticmethod
     def _id() -> str:
-        return uuid.uuid4().hex
+        # Compact opaque IDs keep the exported project below Scratch's JSON limit.
+        while True:
+            block_id = uuid.uuid4().hex[:10]
+            if block_id not in BlockBuilder._used_ids:
+                BlockBuilder._used_ids.add(block_id)
+                return block_id
 
     def _input(self, value: object, parent: str) -> list:
         if isinstance(value, Literal):
@@ -674,21 +684,6 @@ def build_sprite(
 
         body.repeat(number(len(vectors[0])), sum_candidate_score)
 
-        body.conditional(
-            Expression(
-                "operator_gt",
-                inputs={
-                    "OPERAND1": Expression(
-                        "data_itemnumoflist",
-                        inputs={"ITEM": variable("Candidate", variables)},
-                        fields={"LIST": ["History", lists["History"]]},
-                    ),
-                    "OPERAND2": number(0),
-                },
-            ),
-            lambda repeated: repeated.change_variable("Score", number(-1000)),
-        )
-
         def remember_candidate(body2: BlockBuilder) -> None:
             body2.set_variable("Best score", variable("Score", variables))
             body2.set_variable("Best token", variable("Candidate", variables))
@@ -864,6 +859,7 @@ def project_checkpoint_weights(
     dimensions: int,
     feedforward: int,
     context_length: int,
+    dataset_path: Path | None = None,
 ) -> tuple[list[str], dict[str, list[float]], int, int]:
     try:
         import torch
@@ -877,15 +873,9 @@ def project_checkpoint_weights(
     if not isinstance(state, dict):
         raise ValueError("Checkpoint must contain a model state_dict.")
 
-    with vocab_path.open(encoding="utf-8") as vocab_file:
-        vocab = json.load(vocab_file)
-    if not isinstance(vocab, dict):
-        raise ValueError("Vocabulary JSON must be a word-to-ID object.")
-    id_to_word = {token_id: word for word, token_id in vocab.items()}
-    selected_ids = sorted(token_id for token_id in id_to_word if token_id != 0)
-    selected_ids = selected_ids[:vocab_limit]
-    if len(selected_ids) < 2 or id_to_word[selected_ids[0]] != "<UNK>":
-        raise ValueError("Vocabulary must have <UNK> as token ID 1.")
+    id_to_word, selected_ids = select_vocabulary(
+        vocab_path, vocab_limit, dataset_path
+    )
 
     token_embedding = state["token_embedding.weight"]
     original_vocab, original_dimensions = token_embedding.shape
@@ -906,11 +896,24 @@ def project_checkpoint_weights(
         for head in range(heads)
         for offset in range(reduced_head_width)
     ]
-    hidden = [
-        round(index * (state["blocks.0.ffn.net.0.weight"].shape[0] - 1)
-              / max(feedforward - 1, 1))
-        for index in range(feedforward)
-    ]
+    hidden_scores = torch.zeros(
+        state["blocks.0.ffn.net.0.weight"].shape[0], dtype=torch.float32
+    )
+    for layer in range(8):
+        prefix = f"blocks.{layer}.ffn.net."
+        incoming = state[prefix + "0.weight"].to(dtype=torch.float32).square()
+        outgoing = state[prefix + "2.weight"].to(dtype=torch.float32).square()
+        incoming_score = incoming.mean(dim=1)
+        outgoing_score = outgoing.mean(dim=0)
+        hidden_scores += incoming_score / incoming_score.mean()
+        hidden_scores += outgoing_score / outgoing_score.mean()
+    hidden = sorted(
+        sorted(
+            range(len(hidden_scores)),
+            key=lambda index: float(hidden_scores[index]),
+            reverse=True,
+        )[:feedforward]
+    )
 
     def as_list(tensor: object) -> list[float]:
         values = tensor.detach().to(dtype=torch.float32).reshape(-1).tolist()
@@ -977,10 +980,55 @@ def project_checkpoint_weights(
     return [id_to_word[token_id] for token_id in selected_ids], weights, heads, 8
 
 
+def select_vocabulary(
+    vocab_path: Path,
+    vocab_limit: int,
+    dataset_path: Path | None = None,
+) -> tuple[dict[int, str], list[int]]:
+    with vocab_path.open(encoding="utf-8") as vocab_file:
+        vocab = json.load(vocab_file)
+    if not isinstance(vocab, dict):
+        raise ValueError("Vocabulary JSON must be a word-to-ID object.")
+
+    id_to_word: dict[int, str] = {}
+    for word, token_id in vocab.items():
+        if not isinstance(word, str) or not isinstance(token_id, int):
+            raise ValueError("Vocabulary entries must map strings to integer IDs.")
+        if token_id in id_to_word:
+            raise ValueError(f"Vocabulary repeats token ID {token_id}.")
+        id_to_word[token_id] = word
+    if id_to_word.get(0) != "<PAD>" or id_to_word.get(1) != "<UNK>":
+        raise ValueError("Vocabulary must map <PAD> to ID 0 and <UNK> to ID 1.")
+    if vocab_limit < 3:
+        raise ValueError("Vocabulary limit must include PAD, UNK, and one word.")
+
+    regular_tokens = [
+        (token_id, word)
+        for token_id, word in id_to_word.items()
+        if token_id > 1
+    ]
+    if dataset_path is not None:
+        if not dataset_path.is_file():
+            raise FileNotFoundError(f"Dataset file not found: {dataset_path}")
+        text = dataset_path.read_text(encoding="utf-8")
+        frequencies = Counter(re.findall(r"\b\w+\b", text.lower()))
+        regular_tokens.sort(
+            key=lambda entry: (-frequencies.get(entry[1], 0), entry[0])
+        )
+    else:
+        regular_tokens.sort()
+
+    selected_ids = [0, 1] + [
+        token_id for token_id, _ in regular_tokens[: vocab_limit - 2]
+    ]
+    return id_to_word, selected_ids
+
+
 def build_full_sprite(
     words: list[str],
     weights: dict[str, list[float]],
     generation_length: int,
+    temperature: float,
     dimensions: int,
     feedforward: int,
     context_length: int,
@@ -992,6 +1040,7 @@ def build_full_sprite(
     draw_word_broadcast_id: str,
     submit_prompt_broadcast_id: str,
     first_token_broadcast_id: str,
+    token_started_broadcast_id: str,
     shared_input_variables: dict[str, str],
     shared_variables: dict[str, str],
     shared_lists: dict[str, str],
@@ -1023,6 +1072,7 @@ def build_full_sprite(
         "Total weight",
         "Head",
         "Key position",
+        "Key count",
         "Candidate",
         "Best score",
         "Best token",
@@ -1051,6 +1101,11 @@ def build_full_sprite(
     lists = {name: uuid.uuid4().hex for name in activation_names}
     lists["Vocabulary"] = uuid.uuid4().hex
     lists.update(shared_lists)
+    cache_lists = {
+        layer: f"QKV Cache {layer + 1}" for layer in range(layer_count)
+    }
+    for cache_name in cache_lists.values():
+        lists[cache_name] = uuid.uuid4().hex
     weight_shards: dict[str, list[tuple[str, int, int]]] = {}
     for key, values in weights.items():
         shards = []
@@ -1067,6 +1122,8 @@ def build_full_sprite(
         lists[name]: [name, []] for name in activation_names
     }
     scratch_lists[lists["Vocabulary"]] = ["Vocabulary", words]
+    for cache_name in cache_lists.values():
+        scratch_lists[lists[cache_name]] = [cache_name, []]
     for key, values in weights.items():
         for part, (shard_key, start, size) in enumerate(weight_shards[key]):
             label = key.replace("_", " ")
@@ -1080,6 +1137,9 @@ def build_full_sprite(
 
     def v(name: str) -> Expression:
         return variable(name, variables)
+
+    def compare(opcode: str, left: object, right: object) -> Expression:
+        return Expression(opcode, inputs={"OPERAND1": left, "OPERAND2": right})
 
     def item(name: str, index: object) -> Expression:
         return list_item(name, index, lists)
@@ -1161,6 +1221,22 @@ def build_full_sprite(
     def make_index(row: object, width: int, column: object) -> Expression:
         return add(multiply(subtract(row, number(1)), number(width)), column)
 
+    def incremental_condition() -> Expression:
+        # Rebuild once the context fills, because the model then rebases positions.
+        return Expression(
+            "operator_and",
+            inputs={
+                "OPERAND1": compare(
+                    "operator_equals", v("Has Generated Token"), number(1)
+                ),
+                "OPERAND2": compare(
+                    "operator_lt",
+                    list_length("History", lists),
+                    number(context_length),
+                ),
+            },
+        )
+
     def weight_name(layer: int, suffix: str) -> str:
         return f"layer{layer}_{suffix}"
 
@@ -1211,7 +1287,13 @@ def build_full_sprite(
             token_body.repeat(number(output_width), process_row)
             token_body.change_variable("Token position", number(1))
 
-        body.repeat(list_length("History", lists), process_token)
+        body.conditional(
+            incremental_condition(),
+            lambda incremental: incremental.repeat(number(1), process_token),
+            else_body=lambda full: full.repeat(
+                list_length("History", lists), process_token
+            ),
+        )
 
     def layer_norm(
         body: BlockBuilder,
@@ -1222,13 +1304,7 @@ def build_full_sprite(
         last_only: bool = False,
     ) -> None:
         body.delete_all(output_name)
-        if last_only:
-            body.set_variable("Token position", list_length("History", lists))
-        else:
-            body.set_variable("Token position", number(1))
-        token_count: object = number(1) if last_only else list_length(
-            "History", lists
-        )
+        body.set_variable("Token position", number(1))
 
         def normalize_token(token_body: BlockBuilder) -> None:
             token_body.set_variable("Mean", number(0))
@@ -1296,7 +1372,27 @@ def build_full_sprite(
             if not last_only:
                 token_body.change_variable("Token position", number(1))
 
-        body.repeat(token_count, normalize_token)
+        if last_only:
+            body.conditional(
+                incremental_condition(),
+                lambda incremental: incremental.set_variable(
+                    "Token position", number(1)
+                ),
+                else_body=lambda full: full.set_variable(
+                    "Token position", list_length("History", lists)
+                ),
+            )
+            body.repeat(number(1), normalize_token)
+        else:
+            body.conditional(
+                incremental_condition(),
+                lambda incremental: incremental.repeat(
+                    number(1), normalize_token
+                ),
+                else_body=lambda full: full.repeat(
+                    list_length("History", lists), normalize_token
+                ),
+            )
 
     def residual(
         body: BlockBuilder, left_name: str, right_name: str, output_name: str
@@ -1316,9 +1412,20 @@ def build_full_sprite(
 
         body.repeat(list_length(left_name, lists), add_residual)
 
+    def append_qkv_cache(body: BlockBuilder, layer: int) -> None:
+        cache_name = cache_lists[layer]
+        body.set_variable("Position", number(1))
+
+        def cache_qkv_value(inner: BlockBuilder) -> None:
+            inner.add_to_list(cache_name, item("QKV", v("Position")))
+            inner.change_variable("Position", number(1))
+
+        body.repeat(list_length("QKV", lists), cache_qkv_value)
+
     def attention(body: BlockBuilder, layer: int) -> None:
         qkv_key = weight_name(layer, "qkv_weight")
         qkv_bias = weight_name(layer, "qkv_bias")
+        qkv_cache = cache_lists[layer]
         matrix_multiply(
             body,
             "Norm1",
@@ -1328,6 +1435,7 @@ def build_full_sprite(
             dimensions * 3,
             dimensions,
         )
+        append_qkv_cache(body, layer)
         body.delete_all("Attended")
         body.set_variable("Token position", number(1))
         head_width = dimensions // heads
@@ -1338,7 +1446,17 @@ def build_full_sprite(
             def attend_head(head_body: BlockBuilder) -> None:
                 head_body.delete_all("Scores")
                 head_body.set_variable("Total weight", number(0))
+                head_body.set_variable("Best score", number(-1_000_000))
                 head_body.set_variable("Key position", number(1))
+                head_body.conditional(
+                    incremental_condition(),
+                    lambda incremental: incremental.set_variable(
+                        "Key count", list_length("History", lists)
+                    ),
+                    else_body=lambda full: full.set_variable(
+                        "Key count", v("Token position")
+                    ),
+                )
 
                 def score_key(key_body: BlockBuilder) -> None:
                     key_body.set_variable("Accumulator", number(0))
@@ -1373,7 +1491,7 @@ def build_full_sprite(
                             "Accumulator",
                             multiply(
                                 item("QKV", query_index),
-                                item("QKV", key_index),
+                                item(qkv_cache, key_index),
                             ),
                         )
                         dot.change_variable("Dimension", number(1))
@@ -1381,21 +1499,51 @@ def build_full_sprite(
                     key_body.repeat(number(head_width), dot_product)
                     key_body.set_variable(
                         "Temporary value",
-                        mathop(
-                            "e ^",
-                            divide(
-                                v("Accumulator"),
-                                mathop("sqrt", number(head_width)),
-                            ),
+                        divide(
+                            v("Accumulator"),
+                            mathop("sqrt", number(head_width)),
                         ),
                     )
                     key_body.add_to_list("Scores", v("Temporary value"))
-                    key_body.change_variable(
-                        "Total weight", v("Temporary value")
+                    key_body.conditional(
+                        compare(
+                            "operator_gt",
+                            v("Temporary value"),
+                            v("Best score"),
+                        ),
+                        lambda best: best.set_variable(
+                            "Best score", v("Temporary value")
+                        ),
                     )
                     key_body.change_variable("Key position", number(1))
 
-                head_body.repeat(v("Token position"), score_key)
+                head_body.repeat(v("Key count"), score_key)
+                head_body.set_variable("Key position", number(1))
+
+                def normalize_attention_score(
+                    score_body: BlockBuilder,
+                ) -> None:
+                    score_body.set_variable(
+                        "Temporary value",
+                        mathop(
+                            "e ^",
+                            subtract(
+                                item("Scores", v("Key position")),
+                                v("Best score"),
+                            ),
+                        ),
+                    )
+                    score_body.replace_list_item(
+                        "Scores", v("Key position"), v("Temporary value")
+                    )
+                    score_body.change_variable(
+                        "Total weight", v("Temporary value")
+                    )
+                    score_body.change_variable("Key position", number(1))
+
+                head_body.repeat(
+                    list_length("Scores", lists), normalize_attention_score
+                )
                 head_body.set_variable("Dimension", number(1))
 
                 def compute_head_dimension(dim_body: BlockBuilder) -> None:
@@ -1426,12 +1574,12 @@ def build_full_sprite(
                                     item("Scores", v("Key position")),
                                     v("Total weight"),
                                 ),
-                                item("QKV", value_index),
+                                item(qkv_cache, value_index),
                             ),
                         )
                         value_body.change_variable("Key position", number(1))
 
-                    dim_body.repeat(v("Token position"), accumulate_value)
+                    dim_body.repeat(v("Key count"), accumulate_value)
                     dim_body.add_to_list("Attended", v("Accumulator"))
                     dim_body.change_variable("Dimension", number(1))
 
@@ -1441,7 +1589,13 @@ def build_full_sprite(
             token_body.repeat(number(heads), attend_head)
             token_body.change_variable("Token position", number(1))
 
-        body.repeat(list_length("History", lists), attend_token)
+        body.conditional(
+            incremental_condition(),
+            lambda incremental: incremental.repeat(number(1), attend_token),
+            else_body=lambda full: full.repeat(
+                list_length("History", lists), attend_token
+            ),
+        )
 
         matrix_multiply(
             body,
@@ -1461,6 +1615,9 @@ def build_full_sprite(
         top_level=True,
     )
     builder.broadcast("Clear Text", clear_text_broadcast_id)
+    builder.set_variable("Text Cursor X", number(-156))
+    builder.set_variable("Text Cursor Y", number(100))
+    builder.set_variable("Loader Active", number(0))
     for list_name in activation_names:
         builder.delete_all(list_name)
     builder.set_variable("Output", text(""))
@@ -1480,9 +1637,6 @@ def build_full_sprite(
                 ),
             )
 
-            def use_unknown(unknown: BlockBuilder) -> None:
-                unknown.set_variable("Current token", number(1))
-
             inner.conditional(
                 Expression(
                     "operator_lt",
@@ -1491,11 +1645,12 @@ def build_full_sprite(
                         "OPERAND2": number(1),
                     },
                 ),
-                use_unknown,
+                lambda unknown: unknown.set_variable(
+                    "Current token", number(2)
+                ),
             )
             inner.add_to_list("History", v("Current token"))
             inner.set_variable("Text Token Index", v("Current token"))
-            inner.broadcast("Draw Word", draw_word_broadcast_id)
 
             def start_output(output: BlockBuilder) -> None:
                 output.set_variable("Output", v("Current word"))
@@ -1658,6 +1813,26 @@ def build_full_sprite(
     builder.broadcast("Thinking", thinking_broadcast_id)
 
     def generate_token(body: BlockBuilder) -> None:
+        def begin_token_loader(inner: BlockBuilder) -> None:
+            inner.broadcast("Token Started", token_started_broadcast_id)
+            inner.set_variable("Loader Active", number(1))
+
+        body.conditional(
+            compare("operator_equals", v("Has Generated Token"), number(1)),
+            begin_token_loader,
+        )
+
+        def clear_attention_cache(inner: BlockBuilder) -> None:
+            for cache_name in cache_lists.values():
+                inner.delete_all(cache_name)
+
+        body.conditional(
+            Expression(
+                "operator_not",
+                inputs={"OPERAND": incremental_condition()},
+            ),
+            clear_attention_cache,
+        )
         body.delete_all("Hidden")
         body.set_variable("Token position", number(1))
 
@@ -1685,7 +1860,19 @@ def build_full_sprite(
             token_body.repeat(number(dimensions), embed_dimension)
             token_body.change_variable("Token position", number(1))
 
-        body.repeat(list_length("History", lists), embed_token)
+        def embed_incremental_token(incremental: BlockBuilder) -> None:
+            incremental.set_variable(
+                "Token position", list_length("History", lists)
+            )
+            incremental.repeat(number(1), embed_token)
+
+        body.conditional(
+            incremental_condition(),
+            embed_incremental_token,
+            else_body=lambda full: full.repeat(
+                list_length("History", lists), embed_token
+            ),
+        )
 
         for layer in range(layer_count):
             norm1 = weight_name(layer, "ln1_weight")
@@ -1766,24 +1953,6 @@ def build_full_sprite(
 
             inner.repeat(number(dimensions), sum_logit)
 
-            def penalize_seen(seen: BlockBuilder) -> None:
-                seen.change_variable("Accumulator", number(-1000))
-
-            inner.conditional(
-                Expression(
-                    "operator_gt",
-                    inputs={
-                        "OPERAND1": Expression(
-                            "data_itemnumoflist",
-                            inputs={"ITEM": v("Candidate")},
-                            fields={"LIST": ["History", lists["History"]]},
-                        ),
-                        "OPERAND2": number(0),
-                    },
-                ),
-                penalize_seen,
-            )
-
             def update_maximum(best: BlockBuilder) -> None:
                 best.set_variable("Best score", v("Accumulator"))
                 best.set_variable("Best token", v("Candidate"))
@@ -1798,96 +1967,100 @@ def build_full_sprite(
                 ),
                 update_maximum,
             )
-            inner.add_to_list("Scores", v("Accumulator"))
+            if temperature > 0:
+                inner.add_to_list("Scores", v("Accumulator"))
             inner.change_variable("Candidate", number(1))
 
         body.repeat(number(len(words) - 1), score_token)
-        body.set_variable("Total weight", number(0))
-        body.set_variable("Position", number(1))
+        if temperature == 0:
+            body.set_variable("Next token", v("Best token"))
+        else:
+            body.set_variable("Total weight", number(0))
+            body.set_variable("Position", number(1))
 
-        def normalize_logit(inner: BlockBuilder) -> None:
-            inner.set_variable(
-                "Temporary value",
-                mathop(
-                    "e ^",
-                    divide(
-                        subtract(item("Scores", v("Position")), v("Best score")),
-                        number(0.8),
+            def normalize_logit(inner: BlockBuilder) -> None:
+                inner.set_variable(
+                    "Temporary value",
+                    mathop(
+                        "e ^",
+                        divide(
+                            subtract(
+                                item("Scores", v("Position")), v("Best score")
+                            ),
+                            number(temperature),
+                        ),
                     ),
+                )
+                inner.replace_list_item(
+                    "Scores", v("Position"), v("Temporary value")
+                )
+                inner.change_variable("Total weight", v("Temporary value"))
+                inner.change_variable("Position", number(1))
+
+            body.repeat(number(len(words) - 1), normalize_logit)
+            body.set_variable(
+                "Random threshold",
+                Expression(
+                    "operator_random",
+                    inputs={"FROM": number(0), "TO": v("Total weight")},
                 ),
             )
-            inner.replace_list_item(
-                "Scores", v("Position"), v("Temporary value")
-            )
-            inner.change_variable("Total weight", v("Temporary value"))
-            inner.change_variable("Position", number(1))
+            body.set_variable("Cumulative weight", number(0))
+            body.set_variable("Position", number(1))
+            body.set_variable("Candidate", number(2))
+            body.set_variable("Next token", number(0))
 
-        body.repeat(number(len(words) - 1), normalize_logit)
-        body.set_variable(
-            "Random threshold",
-            Expression(
-                "operator_random",
-                inputs={"FROM": number(0), "TO": v("Total weight")},
-            ),
-        )
-        body.set_variable("Cumulative weight", number(0))
-        body.set_variable("Position", number(1))
-        body.set_variable("Candidate", number(2))
-        body.set_variable("Next token", number(0))
+            def sample_token(inner: BlockBuilder) -> None:
+                inner.change_variable(
+                    "Cumulative weight", item("Scores", v("Position"))
+                )
 
-        def sample_token(inner: BlockBuilder) -> None:
-            inner.change_variable(
-                "Cumulative weight", item("Scores", v("Position"))
-            )
+                def select_candidate(selected: BlockBuilder) -> None:
+                    selected.set_variable("Next token", v("Candidate"))
 
-            def select_candidate(selected: BlockBuilder) -> None:
-                selected.set_variable("Next token", v("Candidate"))
+                inner.conditional(
+                    Expression(
+                        "operator_and",
+                        inputs={
+                            "OPERAND1": Expression(
+                                "operator_not",
+                                inputs={
+                                    "OPERAND": Expression(
+                                        "operator_gt",
+                                        inputs={
+                                            "OPERAND1": v("Random threshold"),
+                                            "OPERAND2": v("Cumulative weight"),
+                                        },
+                                    )
+                                },
+                            ),
+                            "OPERAND2": Expression(
+                                "operator_equals",
+                                inputs={
+                                    "OPERAND1": v("Next token"),
+                                    "OPERAND2": number(0),
+                                },
+                            ),
+                        },
+                    ),
+                    select_candidate,
+                )
+                inner.change_variable("Position", number(1))
+                inner.change_variable("Candidate", number(1))
 
-            inner.conditional(
+            body.repeat(number(len(words) - 1), sample_token)
+            body.conditional(
                 Expression(
-                    "operator_and",
+                    "operator_lt",
                     inputs={
-                        "OPERAND1": Expression(
-                            "operator_not",
-                            inputs={
-                                "OPERAND": Expression(
-                                    "operator_gt",
-                                    inputs={
-                                        "OPERAND1": v("Random threshold"),
-                                        "OPERAND2": v("Cumulative weight"),
-                                    },
-                                )
-                            },
-                        ),
-                        "OPERAND2": Expression(
-                            "operator_equals",
-                            inputs={
-                                "OPERAND1": v("Next token"),
-                                "OPERAND2": number(0),
-                            },
-                        ),
+                        "OPERAND1": v("Next token"),
+                        "OPERAND2": number(1),
                     },
                 ),
-                select_candidate,
+                lambda fallback: fallback.set_variable(
+                    "Next token", v("Best token")
+                ),
             )
-            inner.change_variable("Position", number(1))
-            inner.change_variable("Candidate", number(1))
-
-        body.repeat(number(len(words) - 1), sample_token)
-
-        def use_best_if_needed(body2: BlockBuilder) -> None:
-            body2.set_variable("Next token", v("Best token"))
-
-        body.conditional(
-            Expression(
-                "operator_lt",
-                inputs={
-                    "OPERAND1": v("Next token"),
-                    "OPERAND2": number(2),
-                },
-            ),
-            use_best_if_needed,
-        )
         def announce_first_token(inner: BlockBuilder) -> None:
             inner.broadcast("First Token", first_token_broadcast_id)
             inner.set_variable("Has Generated Token", number(1))
@@ -1902,9 +2075,10 @@ def build_full_sprite(
             ),
             announce_first_token,
         )
+        body.set_variable("Loader Active", number(0))
         body.add_to_list("History", v("Next token"))
         body.set_variable("Text Token Index", v("Next token"))
-        body.broadcast("Draw Word", draw_word_broadcast_id)
+        body.broadcast_and_wait("Draw Word", draw_word_broadcast_id)
         body.set_variable(
             "Output",
             Expression(
@@ -1943,12 +2117,13 @@ def build_full_sprite(
     reset.set_variable("Output", text(""))
     reset.set_variable("Text Token Index", number(0))
     reset.set_variable("Is Generating", number(0))
+    reset.set_variable("Loader Active", number(0))
     reset.broadcast("Clear Text", clear_text_broadcast_id)
     reset.add("looks_setsizeto", inputs={"SIZE": number(92)})
 
     return {
         "isStage": False,
-        "name": "TinyGPT Model",
+        "name": "Basalt 1 Story Model",
         "variables": scratch_variables,
         "lists": scratch_lists,
         "broadcasts": {},
@@ -2826,25 +3001,63 @@ def _build_prompt_hint(
     return hint, hint_assets
 
 
-def _add_response_animation(
-    target: dict,
+def _build_ai_cursor(
     broadcast_ids: dict[str, str],
     variables: dict[str, str],
-) -> None:
-    target["blocks"] = {}
-    flag = BlockBuilder(target["blocks"], variables, {})
+) -> tuple[dict, dict[str, bytes]]:
+    cursor_svg = [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
+        'viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" '
+        'fill="#00afff" opacity="0.18"/>'
+    ]
+    cursor_costumes = []
+    cursor_assets: dict[str, bytes] = {}
+    for frame in range(13):
+        if frame == 0:
+            wedge = ""
+        elif frame == 12:
+            wedge = '<circle cx="12" cy="12" r="11" fill="#00afff"/>'
+        else:
+            fraction = frame / 12
+            angle = -math.pi / 2 + fraction * math.tau
+            end_x = 12 + 11 * math.cos(angle)
+            end_y = 12 + 11 * math.sin(angle)
+            large_arc = 1 if fraction > 0.5 else 0
+            wedge = (
+                '<path d="M12 12 L12 1 A11 11 0 '
+                f'{large_arc} 1 {end_x:.4f} {end_y:.4f} Z" '
+                'fill="#00afff"/>'
+            )
+        svg = (cursor_svg[0] + wedge + "</svg>").encode("utf-8")
+        costume = _asset_costume(f"{frame * 100 // 12}%", svg, "svg", 24, 24)
+        cursor_costumes.append(costume)
+        cursor_assets[costume["md5ext"]] = svg
+
+    target, _ = _svg_target(
+        "AI Output Cursor", cursor_assets[cursor_costumes[0]["md5ext"]],
+        24, 24, -300, -200, 7,
+    )
+    target["costumes"] = cursor_costumes
+    target["variables"] = {"loader-frame": ["Loader Frame", 0]}
+    blocks = target["blocks"]
+    local_variables = {**variables, "Loader Frame": "loader-frame"}
+
+    def v(name: str) -> Expression:
+        return variable(name, local_variables)
+
+    def compare(opcode: str, left: object, right: object) -> Expression:
+        return Expression(opcode, inputs={"OPERAND1": left, "OPERAND2": right})
+
+    flag = BlockBuilder(blocks, local_variables, {})
     flag.add("event_whenflagclicked", top_level=True)
     flag.add("looks_hide")
-    flag.add("looks_setsizeto", inputs={"SIZE": number(96)})
     flag.add(
         "motion_gotoxy",
-        inputs={
-            "X": variable("Text Cursor X", variables),
-            "Y": variable("Text Cursor Y", variables),
-        },
+        inputs={"X": number(-300), "Y": number(-200)},
     )
+    flag.add("looks_switchcostumeto", inputs={"COSTUME": text("0%")})
 
-    move = BlockBuilder(target["blocks"], variables, {})
+    move = BlockBuilder(blocks, local_variables, {})
     move.add(
         "event_whenbroadcastreceived",
         fields={
@@ -2858,12 +3071,12 @@ def _add_response_animation(
     move.add(
         "motion_gotoxy",
         inputs={
-            "X": variable("Text Cursor X", variables),
-            "Y": variable("Text Cursor Y", variables),
+            "X": v("Text Cursor X"),
+            "Y": v("Text Cursor Y"),
         },
     )
 
-    first = BlockBuilder(target["blocks"], variables, {})
+    first = BlockBuilder(blocks, local_variables, {})
     first.add(
         "event_whenbroadcastreceived",
         fields={
@@ -2874,10 +3087,13 @@ def _add_response_animation(
         },
         top_level=True,
     )
-    first.add("looks_setsizeto", inputs={"SIZE": number(96)})
+    first.add(
+        "looks_switchcostumeto",
+        inputs={"COSTUME": text("100%")},
+    )
     first.add("looks_show")
 
-    clear = BlockBuilder(target["blocks"], variables, {})
+    clear = BlockBuilder(blocks, local_variables, {})
     clear.add(
         "event_whenbroadcastreceived",
         fields={
@@ -2888,10 +3104,11 @@ def _add_response_animation(
         },
         top_level=True,
     )
+    clear.set_variable("Loader Active", number(0))
     clear.add("looks_hide")
-    clear.add("looks_setsizeto", inputs={"SIZE": number(96)})
+    clear.add("looks_switchcostumeto", inputs={"COSTUME": text("0%")})
 
-    response = BlockBuilder(target["blocks"], variables, {})
+    response = BlockBuilder(blocks, local_variables, {})
     response.add(
         "event_whenbroadcastreceived",
         fields={
@@ -2903,34 +3120,68 @@ def _add_response_animation(
         top_level=True,
     )
     response.set_variable("Is Generating", number(0))
-    response.add("looks_setsizeto", inputs={"SIZE": number(96)})
+    response.set_variable("Loader Active", number(0))
+    response.add("looks_switchcostumeto", inputs={"COSTUME": text("100%")})
+    response.add("looks_show")
 
-    pulse = BlockBuilder(target["blocks"], variables, {})
-    pulse.add("event_whenflagclicked", top_level=True)
+    focus = BlockBuilder(blocks, local_variables, {})
+    focus.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Focus Composer",
+                broadcast_ids["Focus Composer"],
+            ]
+        },
+        top_level=True,
+    )
+    focus.add("looks_hide")
 
-    def pulse_once(body: BlockBuilder) -> None:
-        def while_generating(inner: BlockBuilder) -> None:
-            inner.add("looks_changesizeby", inputs={"CHANGE": number(8)})
-            inner.add("control_wait", inputs={"DURATION": number(0.12)})
-            inner.add("looks_changesizeby", inputs={"CHANGE": number(-8)})
-            inner.add("control_wait", inputs={"DURATION": number(0.12)})
+    token_started = BlockBuilder(blocks, local_variables, {})
+    token_started.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Token Started",
+                broadcast_ids["Token Started"],
+            ]
+        },
+        top_level=True,
+    )
+    token_started.set_variable("Loader Frame", number(0))
+    token_started.add("looks_switchcostumeto", inputs={"COSTUME": text("0%")})
+    token_started.add("looks_show")
 
-        def idle(inner: BlockBuilder) -> None:
-            inner.add("control_wait", inputs={"DURATION": number(0.1)})
+    loop = BlockBuilder(blocks, local_variables, {})
+    loop.add("event_whenflagclicked", top_level=True)
+
+    def advance_loader(body: BlockBuilder) -> None:
+        def while_loading(inner: BlockBuilder) -> None:
+            def advance_if_incomplete(frame: BlockBuilder) -> None:
+                frame.add("looks_nextcostume")
+                frame.change_variable("Loader Frame", number(1))
+                frame.add("control_wait", inputs={"DURATION": number(0.75)})
+
+            inner.conditional(
+                compare("operator_lt", v("Loader Frame"), number(12)),
+                advance_if_incomplete,
+                else_body=lambda complete: complete.add(
+                    "control_wait", inputs={"DURATION": number(0.1)}
+                ),
+            )
 
         body.conditional(
-            Expression(
-                "operator_equals",
-                inputs={
-                    "OPERAND1": variable("Is Generating", variables),
-                    "OPERAND2": number(1),
-                },
+            compare("operator_equals", v("Loader Active"), number(1)),
+            while_loading,
+            else_body=lambda idle: idle.add(
+                "control_wait", inputs={"DURATION": number(0.1)}
             ),
-            while_generating,
-            else_body=idle,
         )
 
-    pulse.forever(pulse_once)
+    loop.forever(advance_loader)
+    target["blocks"] = blocks
+    target["visible"] = False
+    return target, cursor_assets
 
 
 def _build_text_engine(
@@ -3146,80 +3397,6 @@ def _build_text_engine(
     return target, costume_assets
 
 
-def _build_text_cursor(
-    broadcast_ids: dict[str, str],
-    shared_variables: dict[str, str],
-) -> tuple[dict, dict[str, bytes]]:
-    blocks: dict[str, dict] = {}
-    flag = BlockBuilder(blocks, shared_variables, {})
-    flag.add("event_whenflagclicked", top_level=True)
-    flag.add("looks_hide")
-    move = BlockBuilder(blocks, shared_variables, {})
-    move.add(
-        "event_whenbroadcastreceived",
-        fields={
-            "BROADCAST_OPTION": [
-                "Move Text Cursor",
-                broadcast_ids["Move Text Cursor"],
-            ]
-        },
-        top_level=True,
-    )
-    move.add(
-        "motion_gotoxy",
-        inputs={
-            "X": variable("Text Cursor X", shared_variables),
-            "Y": variable("Text Cursor Y", shared_variables),
-        },
-    )
-    move.add("looks_show")
-    for name in ("Clear Text", "Response"):
-        receiver = BlockBuilder(blocks, shared_variables, {})
-        receiver.add(
-            "event_whenbroadcastreceived",
-            fields={"BROADCAST_OPTION": [name, broadcast_ids[name]]},
-            top_level=True,
-        )
-        receiver.add("looks_hide")
-    svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="3" height="16" '
-        'viewBox="0 0 3 16"><rect width="3" height="16" '
-        'fill="#ececf1"/></svg>'
-    ).encode("utf-8")
-    asset_id = hashlib.md5(svg).hexdigest()
-    return {
-        "isStage": False,
-        "name": "Text Cursor",
-        "variables": {},
-        "lists": {},
-        "broadcasts": {},
-        "blocks": blocks,
-        "comments": {},
-        "currentCostume": 0,
-        "costumes": [
-            {
-                "name": "cursor",
-                "bitmapResolution": 1,
-                "dataFormat": "svg",
-                "assetId": asset_id,
-                "md5ext": f"{asset_id}.svg",
-                "rotationCenterX": 1.5,
-                "rotationCenterY": 8,
-            }
-        ],
-        "sounds": [],
-        "volume": 100,
-        "layerOrder": 6,
-        "visible": False,
-        "x": -156,
-        "y": 150,
-        "size": 100,
-        "direction": 90,
-        "draggable": False,
-        "rotationStyle": "all around",
-    }, {f"{asset_id}.svg": svg}
-
-
 def build_project(
     words: list[str], vectors: list[list[float]], generation_length: int
 ) -> dict:
@@ -3274,6 +3451,7 @@ def build_full_project(
     words: list[str],
     weights: dict[str, list[float]],
     generation_length: int,
+    temperature: float,
     dimensions: int,
     feedforward: int,
     context_length: int,
@@ -3283,9 +3461,16 @@ def build_full_project(
 ) -> tuple[dict, dict[str, bytes]]:
     if generation_length < 1:
         raise ValueError("Generation length must be positive.")
-    if len(words) < 3 or words[0] != "<UNK>":
-        raise ValueError("A Scratch model needs <UNK> and at least two words.")
+    if len(words) < 3 or words[:2] != ["<PAD>", "<UNK>"]:
+        raise ValueError("A Scratch model needs <PAD>, <UNK>, and a word.")
+    if not math.isfinite(temperature) or temperature < 0:
+        raise ValueError("Generation temperature must be finite and non-negative.")
     ui_targets = {target["name"]: target for target in ui_concept["targets"]}
+    BlockBuilder._used_ids.update(
+        block_id
+        for target in ui_concept["targets"]
+        for block_id in target.get("blocks", {})
+    )
     required_targets = {
         "Stage",
         "Composer",
@@ -3325,6 +3510,7 @@ def build_full_project(
         "Shift Composer Glyphs": uuid.uuid4().hex,
         "Move Composer Glyphs": uuid.uuid4().hex,
         "Composer Layout Changed": uuid.uuid4().hex,
+        "Token Started": uuid.uuid4().hex,
     }
     broadcast_ids["Response"] = response_id
     stage.setdefault("broadcasts", {}).update(
@@ -3337,6 +3523,7 @@ def build_full_project(
             "Text Cursor X",
             "Text Cursor Y",
             "Is Generating",
+            "Loader Active",
         )
     }
     input_variables = {
@@ -3361,6 +3548,7 @@ def build_full_project(
             shared_variables["Text Cursor X"]: ["Text Cursor X", -156],
             shared_variables["Text Cursor Y"]: ["Text Cursor Y", 100],
             shared_variables["Is Generating"]: ["Is Generating", 0],
+            shared_variables["Loader Active"]: ["Loader Active", 0],
             input_variables["Composer Text"]: ["Composer Text", ""],
             input_variables["Composer Input Active"]: ["Composer Input Active", 0],
             input_variables["Composer Cursor X"]: ["Composer Cursor X", -156],
@@ -3389,6 +3577,7 @@ def build_full_project(
         words,
         weights,
         generation_length,
+        temperature,
         dimensions,
         feedforward,
         context_length,
@@ -3400,25 +3589,16 @@ def build_full_project(
         broadcast_ids["Draw Word"],
         broadcast_ids["Submit Prompt"],
         broadcast_ids["First Token"],
+        broadcast_ids["Token Started"],
         input_variables,
         shared_variables,
         shared_lists,
     )
-    ai_cursor_svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
-        'viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" '
-        'fill="#00afff"/></svg>'
-    ).encode("utf-8")
-    ai_cursor, cursor_dot_assets = _svg_target(
-        "AI Output Cursor", ai_cursor_svg, 24, 24, -156, 100, 7
+    ai_cursor, cursor_dot_assets = _build_ai_cursor(
+        broadcast_ids, shared_variables
     )
-    ai_cursor["visible"] = False
-    _add_response_animation(ai_cursor, broadcast_ids, shared_variables)
     text_engine, text_assets = _build_text_engine(
         words, broadcast_ids, shared_variables, shared_lists
-    )
-    text_cursor, cursor_assets = _build_text_cursor(
-        broadcast_ids, shared_variables
     )
     composer, composer_text_engine, composer_cursor, composer_assets = (
         _build_composer(
@@ -3427,11 +3607,39 @@ def build_full_project(
             input_lists,
         )
     )
-    thinking = copy.deepcopy(ui_targets["Thinking animation"])
-    thinking["visible"] = False
-    _add_broadcast_receiver(
-        thinking, "Thinking", broadcast_ids["Thinking"], "looks_show"
+    thinking_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="92" height="18" '
+        'viewBox="0 0 92 18"><text x="2" y="14" fill="#ececf1" '
+        'font-family="monospace" font-size="12">Thinking...</text></svg>'
+    ).encode("utf-8")
+    thinking, thinking_assets = _svg_target(
+        "Thinking animation", thinking_svg, 92, 18, -110, 100, 8
     )
+    thinking["visible"] = False
+    thinking_start = BlockBuilder(thinking["blocks"], shared_variables, {})
+    thinking_start.add(
+        "event_whenbroadcastreceived",
+        fields={
+            "BROADCAST_OPTION": [
+                "Thinking",
+                broadcast_ids["Thinking"],
+            ]
+        },
+        top_level=True,
+    )
+    thinking_start.add("looks_setsizeto", inputs={"SIZE": number(100)})
+    thinking_start.add(
+        "motion_gotoxy",
+        inputs={
+            "X": operator(
+                "operator_add",
+                variable("Text Cursor X", shared_variables),
+                number(46),
+            ),
+            "Y": variable("Text Cursor Y", shared_variables),
+        },
+    )
+    thinking_start.add("looks_show")
     _add_broadcast_receiver(thinking, "Response", response_id, "looks_hide")
     _add_broadcast_receiver(
         thinking, "First Token", broadcast_ids["First Token"], "looks_hide"
@@ -3440,6 +3648,7 @@ def build_full_project(
     prompt_hint, hint_assets = _build_prompt_hint(broadcast_ids)
     composer_assets.update(hint_assets)
     composer_assets.update(cursor_dot_assets)
+    composer_assets.update(thinking_assets)
     project = {
         "targets": [
             stage,
@@ -3448,7 +3657,6 @@ def build_full_project(
             composer_cursor,
             sprite,
             text_engine,
-            text_cursor,
             composer_text_engine,
             ai_cursor,
             thinking,
@@ -3458,15 +3666,19 @@ def build_full_project(
         "meta": {
             "semver": "3.0.0",
             "vm": ui_concept.get("meta", {}).get("vm", "0.2.0"),
-            "agent": "TinyGPT Scratch exporter",
-            "name": "TinyGPT Story Generator",
+            "agent": "Basalt Labs Scratch exporter",
+            "name": "Basalt 1 Story",
             "description": (
-                "A TinyGPT-powered story generator. Type a prompt, press "
-                "Enter, and watch a story unfold."
+                "An independently developed decoder-only Transformer trained "
+                f"on TinyStories. This Scratch projection retains {layer_count} "
+                f"layers, {heads} attention heads, and a {context_length}-token "
+                f"context, using {dimensions} channels, a {feedforward}-unit "
+                f"feed-forward layer, {len(words)} vocabulary tokens, and "
+                f"signed {WEIGHT_QUANTIZATION_BITS}-bit quantized weights to "
+                "fit Scratch's project-size limit."
             ),
         },
     }
-    text_assets.update(cursor_assets)
     text_assets.update(composer_assets)
     return project, text_assets
 
@@ -3548,21 +3760,32 @@ def write_sb3(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Export TinyGPT as a Scratch story-generation project."
+            "Export Basalt 1 Story as a native Scratch story-generation project."
         )
     )
     parser.add_argument("--checkpoint", type=Path, default=Path("tinygpt.pt"))
     parser.add_argument("--vocab", type=Path, default=Path("vocab.json"))
     parser.add_argument("--ui-project", type=Path, default=Path("Basalt-1 UI.sb3"))
     parser.add_argument("--output", type=Path, default=Path("tinygpt_scratch_demo.sb3"))
-    parser.add_argument("--max-tokens", type=int, default=1159)
+    parser.add_argument("--max-tokens", type=int, default=1080)
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        help="Optional TinyStories text file for frequency-ranked vocabulary selection.",
+    )
     parser.add_argument("--dimensions", type=int, default=80)
-    parser.add_argument("--feedforward", type=int, default=328)
+    parser.add_argument("--feedforward", type=int, default=256)
     parser.add_argument("--context-length", type=int, default=128)
     parser.add_argument("--generation-length", type=int, default=100)
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.8,
+        help="Sampling temperature matching generate.py; use 0 for faster greedy decoding.",
+    )
     args = parser.parse_args()
     if args.max_tokens < 3:
-        parser.error("--max-tokens must be at least 3 (including <UNK>).")
+        parser.error("--max-tokens must include <PAD>, <UNK>, and a word (at least 3).")
     if args.dimensions < 8 or args.dimensions % 8:
         parser.error("--dimensions must be a positive multiple of 8.")
     if args.feedforward < 1:
@@ -3571,6 +3794,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--context-length must be between 1 and 128.")
     if not 1 <= args.generation_length <= 128:
         parser.error("--generation-length must be between 1 and 128.")
+    if not math.isfinite(args.temperature) or args.temperature < 0:
+        parser.error("--temperature must be a finite non-negative number.")
     return args
 
 
@@ -3584,11 +3809,13 @@ def main() -> None:
         args.dimensions,
         args.feedforward,
         args.context_length,
+        args.dataset,
     )
     project, text_assets = build_full_project(
         words,
         weights,
         args.generation_length,
+        args.temperature,
         args.dimensions,
         args.feedforward,
         args.context_length,
@@ -3601,13 +3828,23 @@ def main() -> None:
     print(
         f"Created {args.output} with {layers} layers, {heads} heads, "
         f"{args.dimensions} channels, {args.feedforward} FFN units, "
-        f"{len(words)} vocabulary tokens, and {args.generation_length} generated tokens."
+        f"{len(words)} vocabulary tokens, {args.generation_length} generated tokens, "
+        f"and temperature {args.temperature}."
     )
     print(
-        "All 8 layers, 8 heads, and the full 128-token context are retained. "
-        "Weights use per-tensor signed 12-bit quantization; width, feed-forward "
+        f"Retained {layers} layers, {heads} heads, and a "
+        f"{args.context_length}-token context. "
+        f"Weights use per-tensor signed {WEIGHT_QUANTIZATION_BITS}-bit quantization; "
+        "width, feed-forward "
         "size, and vocabulary are reduced to fit Scratch's 4.5 MB project limit."
     )
+    if args.dataset:
+        print("Vocabulary selection uses corpus token frequency.")
+    else:
+        print(
+            "No dataset was supplied; vocabulary selection uses the checkpoint's "
+            "existing token-ID order."
+        )
 
 
 if __name__ == "__main__":
